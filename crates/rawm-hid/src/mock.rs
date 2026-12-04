@@ -1,20 +1,21 @@
 //! Virtual RAWM devices used by unit tests and by `--mock`.
 //!
-//! A mock device implements the same request/response cycle as real hardware:
-//! `QUERY` returns a configuration block, `CONFIG` applies one, `ACTION`
-//! performs a device action and `NOTIFY` frames are queued for the host.
+//! A mock device speaks the confirmed `CMD` protocol: it reassembles inbound
+//! frames from the chunked report envelope, answers `QUERY` with the device
+//! information JSON, applies `CONFIG` blocks and counts `ACTION` requests.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use rawm_protocol::buttons::MouseKeyMap;
 use rawm_protocol::cmd::{CfgId, Cmd};
-use rawm_protocol::color::Rgb;
 use rawm_protocol::device::{DeviceModel, MODELS, Transport};
-use rawm_protocol::frame::Frame;
+use rawm_protocol::frame::{Frame, Reassembler, chunk_reports};
+use rawm_protocol::info::DeviceInfo;
 use rawm_protocol::keyboard::{FirmwareVersion, HsFrame};
 use rawm_protocol::mouse::MouseParam;
 use rawm_protocol::notify::{self, NotifyEvent};
+use rawm_protocol::report::{Inbound, parse_report};
 
 use crate::error::{Error, Result};
 use crate::transport::{HidDevice, HidDeviceInfo, HidTransport};
@@ -30,27 +31,26 @@ pub struct MockDeviceState {
     pub keys: MouseKeyMap,
     /// Reported firmware version.
     pub firmware: FirmwareVersion,
-    /// Simulated battery voltage.
-    pub battery_millivolts: u16,
+    /// Simulated battery percentage.
+    pub battery_percent: u8,
     /// Simulated charging state.
     pub charging: bool,
     /// Simulated RSSI.
-    pub rssi: i8,
+    pub rssi: u8,
     /// Active onboard slot.
     pub onboard_index: u8,
     /// Number of `SAVE_CONFIG_TO_FDS` actions received.
     pub flash_writes: u32,
     /// Number of `CONFIG` writes received.
     pub ram_writes: u32,
-    /// Lighting mode.
-    pub light_mode: u8,
-    /// Lighting colour.
-    pub light_color: Rgb,
+    /// Lighting byte.
+    pub light_byte: u8,
     /// LED brightness.
     pub brightness: u8,
     /// Sleep timer in seconds.
     pub sleep_time: u16,
     pending: VecDeque<Vec<u8>>,
+    reassembler: Reassembler,
 }
 
 impl MockDeviceState {
@@ -66,31 +66,31 @@ impl MockDeviceState {
                 minor: 7,
                 patch: 2,
             },
-            battery_millivolts: 3996,
+            battery_percent: 85,
             charging: false,
-            rssi: -42,
+            rssi: 0xD8,
             onboard_index: 0,
             flash_writes: 0,
             ram_writes: 0,
-            light_mode: 1,
-            light_color: Rgb::new(0x1E, 0x90, 0xFF),
+            light_byte: 0,
             brightness: 80,
             sleep_time: 300,
             pending: VecDeque::new(),
+            reassembler: Reassembler::lenient(),
         }
     }
 
     /// Queues a `NOTIFY` frame for the host.
     pub fn push_notify(&mut self, event: &NotifyEvent) {
         let payload = encode_notify(event);
-        self.enqueue(Cmd::Notify, payload);
+        self.respond(Cmd::Notify, payload);
     }
 
     /// Handles one inbound report from the host.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the report is not a valid frame.
+    /// Returns [`Error::Protocol`] when a frame cannot be decoded.
     pub fn handle_report(&mut self, report: &[u8]) -> Result<()> {
         // Keyboards speak the raw 32-byte `HS` protocol, not the `CMD`
         // envelope, so the handshake is answered before frame decoding.
@@ -99,41 +99,12 @@ impl MockDeviceState {
             self.pending.push_back(reply.to_vec());
             return Ok(());
         }
-        let frame = Frame::decode(report)?;
-        match frame.cmd {
-            Cmd::Query => {
-                let cfg = frame
-                    .cfg_id()
-                    .ok_or(rawm_protocol::Error::PayloadTooShort {
-                        expected: 1,
-                        actual: 0,
-                    })?;
-                let payload = self.query_payload(cfg);
-                self.enqueue(Cmd::QueryResult, payload);
-            }
-            Cmd::Config => {
-                let cfg = frame
-                    .cfg_id()
-                    .ok_or(rawm_protocol::Error::PayloadTooShort {
-                        expected: 1,
-                        actual: 0,
-                    })?;
-                self.apply_config(cfg, &frame.payload[1..])?;
-                self.ram_writes += 1;
-                self.enqueue(Cmd::QueryResult, frame.payload.clone());
-            }
-            Cmd::Action => {
-                let cfg = frame
-                    .cfg_id()
-                    .ok_or(rawm_protocol::Error::PayloadTooShort {
-                        expected: 1,
-                        actual: 0,
-                    })?;
-                self.apply_action(cfg);
-                self.enqueue(Cmd::QueryResult, frame.payload.clone());
-            }
-            Cmd::Ping => self.enqueue(Cmd::Ping, Vec::new()),
-            Cmd::QueryResult | Cmd::Notify => {}
+        match parse_report(report) {
+            Inbound::Chunk { data, .. } | Inbound::Wired(data) => self.reassembler.push(data),
+            Inbound::BufferSize | Inbound::Unknown(_) => return Ok(()),
+        }
+        while let Some(frame) = self.reassembler.next_frame() {
+            self.handle_frame(frame)?;
         }
         Ok(())
     }
@@ -143,50 +114,102 @@ impl MockDeviceState {
         self.pending.pop_front()
     }
 
-    fn enqueue(&mut self, cmd: Cmd, payload: Vec<u8>) {
-        let frame = if self.model.transport.is_wireless() {
-            Frame::routed(0, cmd, payload)
-        } else {
-            Frame::new(cmd, payload)
+    fn handle_frame(&mut self, frame: Frame) -> Result<()> {
+        match frame.cmd {
+            Cmd::Query => {
+                let text = self.info_json();
+                self.respond(Cmd::QueryResult, text.into_bytes());
+            }
+            Cmd::Config => {
+                if let Some(cfg) = frame.cfg_id() {
+                    self.apply_config(cfg, &frame.payload[1..])?;
+                    self.ram_writes += 1;
+                    // Acknowledge with the configuration identifier; echoing the
+                    // whole block would look like a malformed query result to
+                    // the frame scanner.
+                    self.respond(Cmd::Config, vec![cfg.as_u8()]);
+                }
+            }
+            Cmd::Action => {
+                if let Some(cfg) = frame.cfg_id() {
+                    self.apply_action(cfg);
+                    self.respond(Cmd::Action, vec![cfg.as_u8()]);
+                }
+            }
+            Cmd::Ping => self.respond(Cmd::Ping, Vec::new()),
+            Cmd::QueryResult | Cmd::Notify | Cmd::Other(_) => {}
+        }
+        Ok(())
+    }
+
+    fn respond(&mut self, cmd: Cmd, payload: Vec<u8>) {
+        let frame = Frame::new(cmd, payload);
+        let Ok(body) = frame.encode() else {
+            return;
         };
-        if let Ok(bytes) = frame.encode() {
-            self.pending.push_back(bytes);
+        let channel = if self.model.transport.is_wireless() {
+            Some(0)
+        } else {
+            None
+        };
+        for report in chunk_reports(&body, channel, self.model.report_len) {
+            self.pending.push_back(report);
         }
     }
 
-    fn query_payload(&self, cfg: CfgId) -> Vec<u8> {
-        match cfg {
-            CfgId::MouseParam => {
-                let mut payload = vec![CfgId::MouseParam.as_u8()];
-                payload.extend_from_slice(&self.param.to_bytes());
-                payload
-            }
-            CfgId::MouseKey => {
-                let mut payload = vec![CfgId::MouseKey.as_u8()];
-                payload.extend_from_slice(&self.keys.to_bytes());
-                payload
-            }
-            CfgId::Light => vec![
-                CfgId::Light.as_u8(),
-                self.light_mode,
-                self.light_color.r,
-                self.light_color.g,
-                self.light_color.b,
-            ],
-            CfgId::Brightness => vec![CfgId::Brightness.as_u8(), self.brightness],
-            CfgId::SleepTime => {
-                let mut payload = vec![CfgId::SleepTime.as_u8()];
-                payload.extend_from_slice(&self.sleep_time.to_le_bytes());
-                payload
-            }
-            CfgId::Crc => {
-                let crc = rawm_protocol::crc::crc16_ccitt_false(&self.param.to_bytes());
-                let mut payload = vec![CfgId::Crc.as_u8()];
-                payload.extend_from_slice(&crc.to_be_bytes());
-                payload
-            }
-            other => vec![other.as_u8()],
-        }
+    fn info_json(&self) -> String {
+        let info = DeviceInfo {
+            revision: Some(self.firmware.to_string()),
+            revision_code: Some(
+                u32::from(self.firmware.major) * 100 + u32::from(self.firmware.minor),
+            ),
+            device_name: Some(self.model.name.to_owned()),
+            product_id: Some(u32::from(self.model.pid)),
+            vendor_id: Some(u32::from(self.model.vid)),
+            battery: Some(u32::from(self.battery_percent)),
+            charging: Some(u32::from(self.charging)),
+            cpi: Some(u32::from(self.param.cpi_x)),
+            cpi_levels: Some(self.param.dpi_levels.to_vec()),
+            cpi_level_colors: Some(
+                self.param
+                    .level_colors
+                    .iter()
+                    .map(|c| u32::from(*c))
+                    .collect(),
+            ),
+            polling: Some(u32::from(self.param.polling_rate)),
+            light: Some(u32::from(self.light_byte)),
+            lod: Some(u32::from(self.param.lod)),
+            ms: Some(u32::from(self.param.motion_sync)),
+            at: Some(i32::from(self.param.angle_tuning)),
+            pm: Some(u32::from(self.param.power_mode)),
+            kd: Some(
+                self.param
+                    .key_delays
+                    .iter()
+                    .map(|d| u32::from(*d))
+                    .collect(),
+            ),
+            ocn: Some(u32::from(self.model.caps.onboard_slots)),
+            oci: Some(u32::from(self.onboard_index)),
+            ocs: Some(
+                self.param
+                    .onboard_status
+                    .iter()
+                    .map(|s| u32::from(*s))
+                    .collect(),
+            ),
+            st: Some(u32::from(self.sleep_time)),
+            rctrl: Some(u32::from(self.param.ripple_control)),
+            as_: Some(u32::from(self.param.angle_snapping)),
+            top: Some(u32::from(self.param.tx_output_power)),
+            atp: Some(u32::from(self.param.auto_tx_power)),
+            sst: Some("PAW3395".to_owned()),
+            ob: Some(u32::from(self.param.onboard)),
+            crc: Some(0),
+            ..DeviceInfo::default()
+        };
+        serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_owned())
     }
 
     fn apply_config(&mut self, cfg: CfgId, data: &[u8]) -> Result<()> {
@@ -194,14 +217,13 @@ impl MockDeviceState {
             CfgId::MouseParam => self.param = MouseParam::from_bytes(data)?,
             CfgId::MouseKey => self.keys = MouseKeyMap::from_bytes(data)?,
             CfgId::Light => {
-                if data.len() >= 4 {
-                    self.light_mode = data[0];
-                    self.light_color = Rgb::new(data[1], data[2], data[3]);
+                if let Some(value) = data.first() {
+                    self.light_byte = *value;
                 }
             }
             CfgId::Brightness => {
-                if let Some(level) = data.first() {
-                    self.brightness = *level;
+                if let Some(value) = data.first() {
+                    self.brightness = *value;
                 }
             }
             CfgId::SleepTime => {
@@ -232,35 +254,27 @@ impl MockDeviceState {
 
 fn encode_notify(event: &NotifyEvent) -> Vec<u8> {
     match event {
-        NotifyEvent::Cpi { x, y } => {
+        NotifyEvent::Cpi(value) => {
             let mut payload = vec![notify::NOTIFY_CPI];
-            payload.extend_from_slice(&x.to_le_bytes());
-            payload.extend_from_slice(&y.to_le_bytes());
+            payload.extend_from_slice(&value.to_le_bytes());
             payload
         }
-        NotifyEvent::PollingRate(rate) => {
+        NotifyEvent::Polling(rate) => {
             let mut payload = vec![notify::NOTIFY_POLLING];
             payload.extend_from_slice(&rate.to_le_bytes());
             payload
         }
-        NotifyEvent::JsonInfo(text) => {
-            let mut payload = vec![notify::NOTIFY_JSON_INFO];
+        NotifyEvent::Info(text) => {
+            let mut payload = vec![notify::NOTIFY_INFO];
             payload.extend_from_slice(text.as_bytes());
             payload
         }
-        NotifyEvent::Battery {
-            millivolts,
-            charging,
-        } => {
-            let mut payload = vec![notify::NOTIFY_BATTERY];
-            payload.extend_from_slice(&millivolts.to_le_bytes());
-            payload.push(u8::from(*charging));
-            payload
+        NotifyEvent::Battery { percent, charging } => {
+            vec![notify::NOTIFY_BATTERY, *percent, u8::from(*charging)]
         }
-        NotifyEvent::Rssi(value) => vec![notify::NOTIFY_RSSI, *value as u8],
-        NotifyEvent::GlassMode(enabled) => vec![notify::NOTIFY_GLASS_MODE, u8::from(*enabled)],
+        NotifyEvent::Rssi(value) => vec![notify::NOTIFY_RSSI, *value],
         NotifyEvent::OnboardIndex(index) => vec![notify::NOTIFY_ONBOARD_INDEX, *index],
-        NotifyEvent::Unknown { kind, data } => {
+        NotifyEvent::Other { kind, data } => {
             let mut payload = vec![*kind];
             payload.extend_from_slice(data);
             payload
@@ -302,7 +316,7 @@ impl MockTransport {
             manufacturer: Some("RAWM".to_owned()),
             product: Some(model.name.to_owned()),
             interface_number: model.itf_num,
-            usage_page: 0xFF00,
+            usage_page: model.usage_page,
             usage: 0x0001,
         };
         self.devices
@@ -428,51 +442,64 @@ mod tests {
     }
 
     fn round_trip(device: &mut Box<dyn HidDevice>, frame: &Frame) -> Frame {
-        let encoded = frame.encode().expect("encode");
-        device.write_report(&encoded).expect("write");
-        let mut buffer = [0u8; 64];
-        let len = device.read_report(&mut buffer, 10).expect("read");
-        assert!(len > 0, "device produced no reply");
-        Frame::decode(&buffer[..len]).expect("decode")
+        let body = frame.encode().expect("encode");
+        for report in chunk_reports(&body, None, 64) {
+            device.write_report(&report).expect("write");
+        }
+        let mut reassembler = Reassembler::new();
+        for _ in 0..8 {
+            let mut buffer = [0u8; 64];
+            let len = device.read_report(&mut buffer, 10).expect("read");
+            if len == 0 {
+                break;
+            }
+            if let Inbound::Chunk { data, .. } = parse_report(&buffer[..len]) {
+                reassembler.push(data);
+            }
+            if let Some(frame) = reassembler.next_frame() {
+                return frame;
+            }
+        }
+        panic!("device produced no complete frame");
     }
 
     #[test]
-    fn query_returns_the_default_parameters() {
+    fn query_returns_the_device_info() {
         let (_transport, mut device) = open_mock("sa-mh01-wired");
-        let reply = round_trip(&mut device, &Frame::query(None, CfgId::MouseParam));
+        let reply = round_trip(&mut device, &Frame::query(0));
         assert_eq!(reply.cmd, Cmd::QueryResult);
-        let param = MouseParam::from_bytes(&reply.payload[1..]).expect("parse");
-        assert_eq!(param, MouseParam::default());
+        let text = String::from_utf8(reply.payload).expect("utf8");
+        let info = DeviceInfo::parse(&text).expect("json");
+        assert_eq!(info.firmware(), Some("1.7.2"));
+        assert_eq!(info.cpi, Some(800));
+        assert_eq!(info.polling, Some(1000));
     }
 
     #[test]
     fn config_is_applied_and_echoed() {
-        let (_transport, mut device) = open_mock("sa-mh01-wired");
+        let (transport, mut device) = open_mock("sa-mh01-wired");
         let param = MouseParam {
-            dpi_x: 3200,
-            dpi_y: 3200,
+            cpi_x: 3200,
             ..MouseParam::default()
         };
-        let frame = Frame::config(None, CfgId::MouseParam, &param.to_bytes());
-        let reply = round_trip(&mut device, &frame);
-        assert_eq!(reply.cmd, Cmd::QueryResult);
-        let echoed = MouseParam::from_bytes(&reply.payload[1..]).expect("parse");
-        assert_eq!(echoed.dpi_x, 3200);
-    }
-
-    #[test]
-    fn wireless_device_routes_replies_through_channel_zero() {
-        let (_transport, mut device) = open_mock("sa-mh01-24g");
-        let reply = round_trip(&mut device, &Frame::query(None, CfgId::MouseParam));
-        assert_eq!(reply.channel, Some(0));
+        let reply = round_trip(
+            &mut device,
+            &Frame::config(CfgId::MouseParam, &param.to_bytes()),
+        );
+        assert_eq!(reply.cmd, Cmd::Config);
+        assert_eq!(reply.payload, vec![CfgId::MouseParam.as_u8()]);
+        let state = transport.state("mock://sa-mh01-wired").expect("state");
+        assert_eq!(state.lock().expect("lock").param.cpi_x, 3200);
     }
 
     #[test]
     fn flash_writes_are_counted_separately_from_ram_writes() {
         let (transport, mut device) = open_mock("sa-mh01-wired");
-        let frame = Frame::config(None, CfgId::MouseParam, &MouseParam::default().to_bytes());
-        round_trip(&mut device, &frame);
-        round_trip(&mut device, &Frame::action(None, CfgId::SaveConfigToFds));
+        round_trip(
+            &mut device,
+            &Frame::config(CfgId::MouseParam, &MouseParam::default().to_bytes()),
+        );
+        round_trip(&mut device, &Frame::action(CfgId::SaveConfigToFds, 0));
         let state = transport.state("mock://sa-mh01-wired").expect("state");
         let guard = state.lock().expect("lock");
         assert_eq!(guard.ram_writes, 1);
@@ -486,19 +513,23 @@ mod tests {
             .push_notify(
                 "mock://sa-mh01-wired",
                 &NotifyEvent::Battery {
-                    millivolts: 3996,
+                    percent: 85,
                     charging: true,
                 },
             )
             .expect("push");
         let mut buffer = [0u8; 64];
         let len = device.read_report(&mut buffer, 10).expect("read");
-        let frame = Frame::decode(&buffer[..len]).expect("decode");
+        let mut reassembler = Reassembler::new();
+        if let Inbound::Chunk { data, .. } = parse_report(&buffer[..len]) {
+            reassembler.push(data);
+        }
+        let frame = reassembler.next_frame().expect("frame");
         assert_eq!(frame.cmd, Cmd::Notify);
         assert_eq!(
             notify::parse(&frame.payload).expect("parse"),
             NotifyEvent::Battery {
-                millivolts: 3996,
+                percent: 85,
                 charging: true
             }
         );
@@ -508,14 +539,14 @@ mod tests {
     fn restore_resets_the_parameters() {
         let (transport, mut device) = open_mock("sa-mh01-wired");
         let param = MouseParam {
-            dpi_x: 6400,
+            cpi_x: 6400,
             ..MouseParam::default()
         };
         round_trip(
             &mut device,
-            &Frame::config(None, CfgId::MouseParam, &param.to_bytes()),
+            &Frame::config(CfgId::MouseParam, &param.to_bytes()),
         );
-        round_trip(&mut device, &Frame::action(None, CfgId::Restore));
+        round_trip(&mut device, &Frame::action(CfgId::Restore, 0));
         let state = transport.state("mock://sa-mh01-wired").expect("state");
         assert_eq!(state.lock().expect("lock").param, MouseParam::default());
     }

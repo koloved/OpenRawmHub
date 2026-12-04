@@ -27,6 +27,8 @@ pub struct Args {
     pub debug: bool,
     /// Print the daemon state as JSON and exit.
     pub status: bool,
+    /// Enumerate HID interfaces and run a read-only query.
+    pub probe: bool,
 }
 
 impl Default for Args {
@@ -37,6 +39,7 @@ impl Default for Args {
             mock: false,
             debug: false,
             status: false,
+            probe: false,
         }
     }
 }
@@ -64,6 +67,7 @@ impl Args {
                 "--mock" => args.mock = true,
                 "--debug" => args.debug = true,
                 "--status" => args.status = true,
+                "--probe" => args.probe = true,
                 "--help" | "-h" => return Err(help_text()),
                 "--version" | "-V" => return Err(version_text()),
                 other => return Err(format!("unknown argument: {other}\n\n{}", help_text())),
@@ -98,6 +102,7 @@ pub fn help_text() -> String {
            --mock        Use virtual devices instead of real hardware\n\
            --debug       Enable debug logging and the debug tab\n\
            --status      Print the daemon state as JSON and exit\n\
+           --probe       Enumerate HID interfaces and run a read-only query\n\
            -h, --help    Print this help\n\
            -V, --version Print the version\n",
         env!("CARGO_PKG_VERSION")

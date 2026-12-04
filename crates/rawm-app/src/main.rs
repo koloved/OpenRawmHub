@@ -14,6 +14,7 @@ mod device;
 mod error;
 mod i18n;
 mod ipc;
+mod probe;
 mod ui;
 
 use std::time::Duration;
@@ -58,6 +59,9 @@ fn run(args: Args) -> error::Result<()> {
     init_logging(args.debug);
     if args.status {
         return print_status();
+    }
+    if args.probe {
+        return probe::run(args.mock);
     }
     match args.mode {
         Mode::Daemon => daemon::Daemon::new(args)?.run(),

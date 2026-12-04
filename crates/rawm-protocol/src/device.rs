@@ -75,6 +75,8 @@ pub struct DeviceModel {
     pub report_len: usize,
     /// HID interface number.
     pub itf_num: i32,
+    /// HID usage page of the vendor collection.
+    pub usage_page: u16,
     /// Capability matrix.
     pub caps: DeviceCapability,
 }
@@ -97,18 +99,20 @@ pub static MODELS: &[DeviceModel] = &[
         pid: 0x232C,
         transport: Transport::Wired,
         report_len: 64,
-        itf_num: 1,
+        itf_num: 2,
+        usage_page: 0xFF00,
         caps: SA_MH01,
     },
     DeviceModel {
         id: "sa-mh01-24g",
-        name: "RAWM SA-MH01 (2.4G)",
+        name: "RAWM SA-MH01 (2.4G receiver)",
         kind: DeviceKind::Mouse,
         vid: RAWM_VID,
         pid: 0x232A,
         transport: Transport::Wireless24G,
         report_len: 64,
-        itf_num: 1,
+        itf_num: 2,
+        usage_page: 0xFF00,
         caps: SA_MH01,
     },
     DeviceModel {
@@ -120,6 +124,7 @@ pub static MODELS: &[DeviceModel] = &[
         transport: Transport::Wired,
         report_len: 32,
         itf_num: 1,
+        usage_page: 0xFF00,
         caps: AK60,
     },
     DeviceModel {
@@ -131,6 +136,7 @@ pub static MODELS: &[DeviceModel] = &[
         transport: Transport::Wired,
         report_len: 32,
         itf_num: 1,
+        usage_page: 0xFF00,
         caps: Z68A,
     },
 ];

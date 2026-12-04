@@ -1,41 +1,54 @@
-//! Command and configuration identifiers of the RAWM `CMD` envelope.
+//! Command and configuration identifiers of the RAWM `CMD` protocol.
+//!
+//! Confirmed against the vendor web bundle (`RAWM HUBv3.0 beta`, `main.js` /
+//! `static/js`) and the measured `SA-MH01` captures recorded in
+//! `docs/protocol/framing.md`.
 
-/// Top-level command byte carried by every framed message.
+/// Top-level command carried in the low nibble of the frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
 pub enum Cmd {
-    /// Host asks the device for a configuration block.
-    Query = 0x01,
+    /// Host asks the device for its information block.
+    Query,
     /// Device answers a [`Cmd::Query`].
-    QueryResult = 0x02,
+    QueryResult,
     /// Host writes a configuration block.
-    Config = 0x03,
-    /// Host triggers a device action (save, restore, reboot, ...).
-    Action = 0x06,
+    Config,
+    /// Host triggers a device action.
+    Action,
     /// Device pushes an unsolicited status update.
-    Notify = 0x0B,
-    /// Keep-alive / liveness probe.
-    Ping = 0x0E,
+    Notify,
+    /// Keep-alive probe.
+    Ping,
+    /// A command this build does not name.
+    Other(u8),
 }
 
 impl Cmd {
-    /// Returns the wire representation of the command.
+    /// Returns the four-bit wire value.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        self as u8
+        match self {
+            Self::Query => 0x1,
+            Self::QueryResult => 0x2,
+            Self::Config => 0x3,
+            Self::Action => 0x6,
+            Self::Notify => 0xB,
+            Self::Ping => 0xE,
+            Self::Other(value) => value & 0x0F,
+        }
     }
 
-    /// Parses a command byte.
+    /// Parses the four-bit wire value.
     #[must_use]
-    pub const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0x01 => Some(Self::Query),
-            0x02 => Some(Self::QueryResult),
-            0x03 => Some(Self::Config),
-            0x06 => Some(Self::Action),
-            0x0B => Some(Self::Notify),
-            0x0E => Some(Self::Ping),
-            _ => None,
+    pub const fn from_u8(value: u8) -> Self {
+        match value & 0x0F {
+            0x1 => Self::Query,
+            0x2 => Self::QueryResult,
+            0x3 => Self::Config,
+            0x6 => Self::Action,
+            0xB => Self::Notify,
+            0xE => Self::Ping,
+            other => Self::Other(other),
         }
     }
 
@@ -62,6 +75,8 @@ pub enum CfgId {
     SleepTime = 0x21,
     /// CRC-16 wrapper block.
     Crc = 0x24,
+    /// Firmware channel selector (`RAWM Gaming` / `Standard`).
+    GamingChannel = 0x27,
     /// LED brightness.
     Brightness = 0x31,
     /// Reboot the device.
@@ -91,6 +106,7 @@ impl CfgId {
             0x18 => Some(Self::MouseFunction),
             0x21 => Some(Self::SleepTime),
             0x24 => Some(Self::Crc),
+            0x27 => Some(Self::GamingChannel),
             0x31 => Some(Self::Brightness),
             0x33 => Some(Self::Reboot),
             0x34 => Some(Self::SaveConfigToFds),
@@ -110,6 +126,9 @@ impl CfgId {
     }
 }
 
+/// Operating-system identifier sent in the `QUERY` payload.
+pub const OS_PC: u8 = 3;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,9 +143,9 @@ mod tests {
             Cmd::Notify,
             Cmd::Ping,
         ] {
-            assert_eq!(Cmd::from_u8(cmd.as_u8()), Some(cmd));
+            assert_eq!(Cmd::from_u8(cmd.as_u8()), cmd);
         }
-        assert_eq!(Cmd::from_u8(0x7F), None);
+        assert_eq!(Cmd::from_u8(0x7), Cmd::Other(0x7));
     }
 
     #[test]
@@ -138,6 +157,7 @@ mod tests {
             CfgId::MouseFunction,
             CfgId::SleepTime,
             CfgId::Crc,
+            CfgId::GamingChannel,
             CfgId::Brightness,
             CfgId::Reboot,
             CfgId::SaveConfigToFds,

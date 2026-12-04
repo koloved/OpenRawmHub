@@ -18,6 +18,7 @@ pub mod crc;
 pub mod device;
 pub mod error;
 pub mod frame;
+pub mod info;
 pub mod keyboard;
 pub mod mouse;
 pub mod notify;

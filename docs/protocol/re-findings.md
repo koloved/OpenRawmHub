@@ -1,120 +1,77 @@
 # Reverse-engineering findings
 
-All offsets are **file offsets** in the analysed binary. Strings were extracted
-with a byte-oriented scan of the whole file; no disassembly of protected code
-was attempted.
+## Correction to the first pass
 
-## Target A — `RAWM HUBv3.0 beta.exe`
+An earlier revision of this document claimed `RAWM HUBv3.0 beta.exe` was
+VMProtect-protected. **That was wrong.** The sections `CPADinfo`, `.gxfg`,
+`.retplne`, `LZMADEC` and `malloc_h` are standard MSVC and Chromium/Electron
+artefacts, and the binary is a plain Electron application:
 
-| Property | Value |
+| Marker | Evidence |
 |---|---|
-| Size | `176,607,744` bytes |
-| Format | PE32+ (`MZ`, `PE\0\0`), machine `0x8664` (x86-64) |
-| Sections | 14 |
-| `.text` | virtual size `144,133,845` — implausibly large for hand-written code |
-| Notable sections | `CPADinfo`, `LZMADEC`, `malloc_h`, `.gxfg`, `.retplne` |
+| `app.asar` | `resources/app.asar`, 1,640,171 bytes |
+| `chrome_100_percent.pak`, `icudtl.dat`, `v8_context_snapshot.bin` | Electron runtime files |
+| `LICENSE.electron.txt`, `LICENSES.chromium.html` | Electron distribution |
+| `package.json` | `"main": "main.js"`, `electron-updater` dependency |
 
-### Conclusion: the binary is protected
+The application logic is **JavaScript**, not native code, and it is fully
+readable.
 
-`CPADinfo` is a VMProtect section name, and `.gxfg` / `.retplne` are consistent
-with a VMProtect mutation/obfuscation pass. The oversized `.text` section is the
-virtualised code blob.
+## Target A — `RAWM HUBv3.0 beta` (Electron)
 
-A full-file ASCII scan for protocol identifiers returned **one** hit:
-
-| String | Offset |
-|---|---|
-| `onboard` | `0x8F28AAB` |
-
-No hits for `MOUSE_KEY`, `MOUSE_FUNCTION`, `SAVE_CONFIG`, `SA-MH01`, `AK60`,
-`Z68A`, `IQ_GET_SOFT_DRV_VER`, `writeHsFrame`, `SYNC!`, `X-Polling`,
-`GlassMode`, `MotionSync`, `AngleSnap`, `RippleControl`, `calib_lod` or `RAWM`.
-
-**Status: `unconfirmed` for every packet layout.** Static extraction of the
-protocol tables from this binary is not feasible without unpacking the
-VMProtect layer, which is out of scope for v1. Confirmation must come from live
-HID captures against a physical device.
-
-## Target B — `RAWMHUB.exe` v1.7.0.2
-
-| Property | Value |
-|---|---|
-| Size | `34,461,696` bytes |
-| Format | PE32+ (`MZ`, `PE\0\0`), machine `0x8664` |
-| Sections | 6 |
-| `.text` | `3,776,190` |
-| `.rsrc` | `29,599,832` — a Qt resource bundle |
-
-### Confirmed strings
-
-| String | Offset | Meaning |
-|---|---|---|
-| `SYNC!@#$%^` | `0x3DF508` | Payload of the legacy `SYNC` packet (`0xC0 0x92 ... SYNC!`) |
-| `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | `0x3DF4C0` | Nordic UART Service TX characteristic (Bluetooth, excluded from v1) |
-| `resources/themes/black/ra_main/home/product/onboard-activated.png` | `0x6558C0` | Qt resource path; confirms the `onboard` UI concept |
-| `mouse_key` | `0x3C4F68` | Configuration key |
-| `mouse_function` | `0x3C4FC0` | Configuration key |
-| `polling_rate` | `0x3C5298` | Configuration key |
-| `power_mode` | `0x3C52D8` | Configuration key |
-| `battery` | `0x3C51A0` | Configuration key |
-| `angle_tuning` | `0x3C5350` | Configuration key |
-| `lods` | `0x3C5360` | Configuration key |
-| `calib_lod` | `0x3C5398` | Configuration key (deferred to v2) |
-| `glass_mode` | `0x3C53A8` | Configuration key |
-| `rssi` | `0xFBE1D3` | Configuration key |
-| `restore` | `0x593306` | Action label |
-| `-ENCRYPTED-` | `0x3C5xxx` | Marker used by the vendor's encrypted configuration blobs |
-| `RaWmTeCh202405171102` | `0x3C5xxx` | Vendor build identifier |
-| `USERPROFILE`, `rawmhub` | `0x3C5xxx` | Configuration directory under the user profile |
-
-### Device descriptor schema (confirmed key names)
-
-The region `0x3C4E80..0x3C5900` contains a contiguous JSON schema used to
-describe every supported model. The keys below are confirmed present:
+### Layout
 
 ```text
-keys touch mouse_keys data auto_click auto_click_down auto_click_up
-auto_click_rand mouse_function function function_data function_text macro
-activate press release repeat long_press long_press_repeat long_press_release
-toggle_repeat macro_endKey macro_toggleKey steps duration wait code event locked
-label visible alias icon setup_icon display_name battery reconnect_timeout
-without_activate mouse keyboard receiver working_modes light light_colors
-red green blue enhancement cpi_range cpi_step cpi_levels cpi_xy polling_rates
-boost_polling_rates polling_rate_max power_modes power_modes2 power_mode_tips
-shortcuts models battery_levels vendor_id product_id angle_tuning lods
-STRID_SETTING_UNIT_MM calib_lod glass_mode oms.hub JSON revision revision_code
-config_num cpi polling cpi_l cpi_l_c ob esb_addr esb_selected esb_ch lod lod_c
-rctrl chr top atp co rf_ch crc lua noack ocn oci ocs ec dgom wired
-WHEELUP WHEELDOWN devName url url2 md5 mandatory
+$PLUGINSDIR/
+├── RAWM HUBv3.0 beta.exe          Electron host (176 MB)
+├── resources/
+│   ├── app.asar                   main process + updater (1.6 MB)
+│   ├── app.asar.unpacked/         icons
+│   └── web/                       the actual UI and protocol code
+│       ├── Config/env-models.json device catalogue
+│       └── static/js/index-*.js   bundled protocol implementation
 ```
 
-### What this confirms for v1
+### What the bundle contains
 
-1. The vendor describes devices declaratively (`models`, `vendor_id`,
-   `product_id`, `working_modes`, `cpi_range`, `cpi_step`, `cpi_levels`,
-   `cpi_xy`, `polling_rates`, `power_modes`, `lods`, `battery_levels`) — the
-   same shape as `DeviceCapability` in `rawm-protocol`.
-2. Button remapping is a first-class concept (`mouse_keys`, `mouse_function`,
-   `function`, `function_data`, `function_text`).
-3. `WHEELUP` / `WHEELDOWN` are distinct action names.
-4. `esb_*` keys describe the 2.4G link (`esb_addr`, `esb_ch`, `esb_selected`),
-   and `rf_ch` / `noack` / `crc` describe radio parameters.
-5. `ob`, `ocn`, `oci`, `ocs` are onboard-slot related fields.
+`static/js/index-QPvBsBFV.js` (2.1 MB) implements the **new protocol** used by
+the `LEVIATHAN V4 GT` (`373E:0098`) and the `NYX60` keyboards. It talks to the
+device through WebHID feature reports:
 
-### What remains `inferred`
+```js
+setReport(bytes)  → device.sendFeatureReport(0, bytes)   // 64-byte report
+getReport(bytes)  → device.receiveFeatureReport(0)
+```
 
-The **byte layout** of every HID packet. The vendor binary stores the schema,
-not the wire format, in readable form. The layouts in
-[mouse-param.md](mouse-param.md) and [buttons-and-functions.md](buttons-and-functions.md)
-are therefore `inferred` and must be validated against a live capture before
-being trusted on hardware.
+with a request layout of `[2]=deviceId, [3]=cmd, [4]=group, [5]=subcmd, [6..]=payload`
+and a response that starts with `0xA1` at index `0` or `1` depending on the
+interface (`hidIndex`).
 
-## Next steps
+**This protocol does not apply to the `SA-MH01`.** The v3.0 catalogue
+(`Config/env-models.json`) lists only `LEVIATHAN V4 GT` (`373E:0098`/`0099`) and
+`NYX60` (`39AB:9005`, `371C:A010`, `3151:5068`) — no `1915` device at all.
 
-1. Capture a live HID session with `RAWMHUB.exe` on a physical `SA-MH01`
-   (USBPcap or Wireshark with the `usbmon`/`USBPcap` backend).
-2. Diff the captured `QUERY_RESULT` payloads against the layouts in this
-   directory and promote `inferred` fields to `confirmed`.
-3. Re-run the analysis on an unpacked `RAWM HUBv3.0 beta.exe` if a clean dump
-   becomes available.
+## Target B — `better-rawmhub` (open reference)
+
+`better-rawmhub/src/hid.js` documents the **`CMD` protocol** used by the
+`SA-MH01` and the rest of the `1915` family, reconstructed from the vendor
+bundle and measured on hardware. Its `src/catalogue.json` carries the full
+device descriptors.
+
+This is the authoritative source for the `SA-MH01`, and it matches the live
+capture recorded in [sa-mh01.md](sa-mh01.md).
+
+## Target C — `RAWMHUB.exe` v1.7.0.2 (legacy Qt)
+
+The legacy binary is a Qt application (`resources/themes/...` resource paths,
+29 MB `.rsrc`). It contains the same configuration keys (`mouse_key`,
+`mouse_function`, `polling_rate`, `power_mode`, `calib_lod`, `glass_mode`) and
+the `SYNC!@#$%^` literal at file offset `0x3DF508`.
+
+## Clean-room note
+
+The vendor JavaScript and the `better-rawmhub` sources were read **as a protocol
+specification only**. No vendor code, asset, locale string or table was copied
+into this repository; every struct, encoder and test here is written from
+scratch in Rust.
 

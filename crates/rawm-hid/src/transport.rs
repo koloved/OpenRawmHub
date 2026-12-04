@@ -34,6 +34,16 @@ impl HidDeviceInfo {
         is_rawm_vid(self.vendor_id)
     }
 
+    /// Returns `true` when this is the vendor-defined HID collection.
+    ///
+    /// Windows refuses to open the standard mouse and keyboard collections
+    /// (`usage_page 0x01`), so the protocol only ever talks to the vendor
+    /// collection (`usage_page >= 0xFF00`).
+    #[must_use]
+    pub fn is_vendor_collection(&self) -> bool {
+        self.usage_page >= 0xFF00
+    }
+
     /// Looks up the model descriptor for this device.
     #[must_use]
     pub fn model(&self) -> Option<&'static DeviceModel> {

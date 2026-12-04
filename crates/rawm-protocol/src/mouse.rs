@@ -1,168 +1,159 @@
 //! `CFG.MOUSE_PARAM (0x15)` payload.
 //!
-//! The byte layout below is a **documented, round-trip-tested model** of the
-//! parameter block. Field offsets are recorded in
-//! `docs/protocol/mouse-param.md`; fields whose exact vendor offset could not
-//! be confirmed are marked `inferred` there.
+//! The layout is **confirmed** against `writeMouseConfig()` in the vendor web
+//! bundle and the measured `SA-MH01` traffic. It is a self-describing block:
+//! every variable-length section is prefixed by its element count, so the
+//! parser never needs a fixed size.
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{Lod, PowerMode};
-use crate::color::Rgb;
 use crate::{Error, Result};
 
-/// Size of the `MOUSE_PARAM` block in bytes.
-///
-/// The block must fit into a single chunk together with the configuration
-/// identifier: `1 (command) + 1 (identifier) + 60 = 62 <= 63`.
-pub const MOUSE_PARAM_LEN: usize = 60;
-
-/// Number of configurable DPI stages.
+/// Number of DPI stages the firmware always expects.
 pub const DPI_STAGES: usize = 8;
 
-/// Byte offsets inside the `MOUSE_PARAM` block.
-pub mod offsets {
-    /// Active X DPI (`u16` little-endian).
-    pub const DPI_X: usize = 0;
-    /// Active Y DPI (`u16` little-endian).
-    pub const DPI_Y: usize = 2;
-    /// Eight DPI stages (`u16` little-endian each).
-    pub const DPI_STAGES: usize = 4;
-    /// Eight per-stage colours (three bytes each).
-    pub const DPI_COLORS: usize = 20;
-    /// Polling rate in Hz (`u16` little-endian).
-    pub const POLLING_RATE: usize = 44;
-    /// Power mode (`u8`).
-    pub const POWER_MODE: usize = 46;
-    /// Lift-off distance (`u8`).
-    pub const LOD: usize = 47;
-    /// Key debounce delay (`u8`).
-    pub const KEY_DELAY: usize = 48;
-    /// Sensor toggle bitfield (`u8`).
-    pub const FLAGS: usize = 49;
-    /// Angle tuning (`u8`).
-    pub const ANGLE_TUNING: usize = 50;
-    /// Sleep timer in seconds (`u16` little-endian).
-    pub const SLEEP_TIME: usize = 52;
-    /// Onboard status flags (`u8`).
-    pub const ONBOARD_STATUS: usize = 54;
-}
-
-/// Bit of [`offsets::FLAGS`] enabling Motion Sync.
-pub const FLAG_MOTION_SYNC: u8 = 1 << 0;
-/// Bit of [`offsets::FLAGS`] enabling Angle Snapping.
-pub const FLAG_ANGLE_SNAPPING: u8 = 1 << 1;
-/// Bit of [`offsets::FLAGS`] enabling Ripple Control.
-pub const FLAG_RIPPLE_CONTROL: u8 = 1 << 2;
-/// Bit of [`offsets::FLAGS`] enabling Glass Mode.
-pub const FLAG_GLASS_MODE: u8 = 1 << 3;
+/// Battery table of the `SA-MH01`, ordered from full to empty.
+pub const SA_MH01_BATTERY_LEVELS: [u16; 11] = [
+    4100, 4020, 3900, 3790, 3720, 3670, 3630, 3610, 3560, 3480, 3200,
+];
 
 /// The full mouse parameter block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MouseParam {
-    /// Active X DPI.
-    pub dpi_x: u16,
-    /// Active Y DPI.
-    pub dpi_y: u16,
-    /// The eight configurable DPI stages.
-    pub dpi_stages: [u16; DPI_STAGES],
-    /// Per-stage indicator colours.
-    pub dpi_colors: [Rgb; DPI_STAGES],
+    /// Active X CPI.
+    pub cpi_x: u16,
+    /// Active Y CPI, used only when [`Self::split_xy`] is set.
+    pub cpi_y: u16,
+    /// Whether X and Y are configured independently.
+    pub split_xy: bool,
     /// Polling rate in Hz.
     pub polling_rate: u16,
-    /// Wireless power mode.
-    pub power_mode: PowerMode,
-    /// Lift-off distance.
-    pub lod: Lod,
-    /// Key debounce delay.
-    pub key_delay: u8,
+    /// Lighting byte written alongside the parameters.
+    pub light_byte: u8,
+    /// The eight DPI stages; unused slots are zero.
+    pub dpi_levels: [u32; DPI_STAGES],
+    /// Active onboard slot.
+    pub onboard: u8,
+    /// Power mode index (`0` Office, `1` LP, `2` HP, `3` Gaming+).
+    pub power_mode: u8,
+    /// Lift-off distance index.
+    pub lod: u8,
+    /// Per-button debounce delays.
+    pub key_delays: Vec<u8>,
     /// Motion Sync toggle.
     pub motion_sync: bool,
+    /// Angle tuning value.
+    pub angle_tuning: u8,
     /// Angle Snapping toggle.
     pub angle_snapping: bool,
     /// Ripple Control toggle.
     pub ripple_control: bool,
+    /// Per-stage indicator colours, three bits each.
+    pub level_colors: Vec<u8>,
+    /// Transmitter output power, `0xFF` when the device does not report it.
+    pub tx_output_power: u8,
+    /// Battery voltage table, ordered from full to empty.
+    pub battery_levels: Vec<u16>,
+    /// Automatic transmitter power.
+    pub auto_tx_power: u8,
+    /// Onboard status flags.
+    pub onboard_status: Vec<u8>,
     /// Glass Mode toggle.
     pub glass_mode: bool,
-    /// Angle tuning value.
-    pub angle_tuning: u8,
-    /// Sleep timer in seconds.
-    pub sleep_time: u16,
-    /// Onboard status flags reported by the device.
-    pub onboard_status: u8,
 }
 
 impl Default for MouseParam {
     fn default() -> Self {
         Self {
-            dpi_x: 800,
-            dpi_y: 800,
-            dpi_stages: [400, 800, 1200, 1600, 2400, 3200, 6400, 12_800],
-            dpi_colors: [
-                Rgb::new(0xFF, 0x00, 0x00),
-                Rgb::new(0x00, 0xFF, 0x00),
-                Rgb::new(0x00, 0x80, 0xFF),
-                Rgb::new(0xFF, 0xFF, 0x00),
-                Rgb::new(0xFF, 0x00, 0xFF),
-                Rgb::new(0x00, 0xFF, 0xFF),
-                Rgb::new(0xFF, 0xFF, 0xFF),
-                Rgb::new(0x80, 0x00, 0xFF),
-            ],
+            cpi_x: 800,
+            cpi_y: 800,
+            split_xy: false,
             polling_rate: 1000,
-            power_mode: PowerMode::Hp,
-            lod: Lod::Low,
-            key_delay: 4,
+            light_byte: 0,
+            dpi_levels: [400, 800, 1600, 3200, 0, 0, 0, 0],
+            onboard: 0,
+            power_mode: 2,
+            lod: 0,
+            key_delays: vec![4; DPI_STAGES],
             motion_sync: true,
+            angle_tuning: 0,
             angle_snapping: false,
             ripple_control: true,
+            level_colors: vec![0; DPI_STAGES],
+            tx_output_power: 0xFF,
+            battery_levels: SA_MH01_BATTERY_LEVELS.to_vec(),
+            auto_tx_power: 0,
+            onboard_status: Vec::new(),
             glass_mode: false,
-            angle_tuning: 0,
-            sleep_time: 300,
-            onboard_status: 0,
         }
     }
 }
 
 impl MouseParam {
-    /// Serializes the block into its 64-byte wire representation.
+    /// Returns `true` when X and Y differ and split mode is enabled.
     #[must_use]
-    pub fn to_bytes(self) -> [u8; MOUSE_PARAM_LEN] {
-        let mut out = [0u8; MOUSE_PARAM_LEN];
-        out[offsets::DPI_X..offsets::DPI_X + 2].copy_from_slice(&self.dpi_x.to_le_bytes());
-        out[offsets::DPI_Y..offsets::DPI_Y + 2].copy_from_slice(&self.dpi_y.to_le_bytes());
-        for (index, stage) in self.dpi_stages.iter().enumerate() {
-            let offset = offsets::DPI_STAGES + index * 2;
-            out[offset..offset + 2].copy_from_slice(&stage.to_le_bytes());
+    pub const fn uses_split_xy(&self) -> bool {
+        self.split_xy && self.cpi_x != self.cpi_y
+    }
+
+    /// Serializes the block into its wire representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let split = self.uses_split_xy();
+        let wide = self.dpi_levels.iter().any(|level| *level > 0xFFFF);
+        let combined = u32::from(self.cpi_x) | (u32::from(self.cpi_y) << 16);
+
+        let mut out = Vec::with_capacity(128);
+        if split {
+            out.extend_from_slice(&[0, 0]);
+        } else {
+            out.extend_from_slice(&self.cpi_x.to_le_bytes());
         }
-        for (index, colour) in self.dpi_colors.iter().enumerate() {
-            let offset = offsets::DPI_COLORS + index * 3;
-            out[offset] = colour.r;
-            out[offset + 1] = colour.g;
-            out[offset + 2] = colour.b;
+        out.extend_from_slice(&self.polling_rate.to_le_bytes());
+        out.push(self.light_byte);
+        if wide {
+            out.push(0);
+        } else {
+            out.push(DPI_STAGES as u8);
+            for level in self.dpi_levels {
+                out.extend_from_slice(&(level as u16).to_le_bytes());
+            }
         }
-        out[offsets::POLLING_RATE..offsets::POLLING_RATE + 2]
-            .copy_from_slice(&self.polling_rate.to_le_bytes());
-        out[offsets::POWER_MODE] = self.power_mode.as_u8();
-        out[offsets::LOD] = self.lod.as_u8();
-        out[offsets::KEY_DELAY] = self.key_delay;
-        let mut flags = 0u8;
-        if self.motion_sync {
-            flags |= FLAG_MOTION_SYNC;
+        out.push(self.onboard);
+        out.push(self.power_mode);
+        if split {
+            out.extend_from_slice(&combined.to_le_bytes());
+        } else {
+            out.extend_from_slice(&[0, 0, 0, 0]);
         }
-        if self.angle_snapping {
-            flags |= FLAG_ANGLE_SNAPPING;
+        if wide {
+            out.push(0);
+        } else {
+            out.push(DPI_STAGES as u8);
+            for level in self.dpi_levels {
+                out.extend_from_slice(&level.to_le_bytes());
+            }
         }
-        if self.ripple_control {
-            flags |= FLAG_RIPPLE_CONTROL;
+        out.push(self.lod);
+        out.push(self.key_delays.len() as u8);
+        out.extend_from_slice(&self.key_delays);
+        out.push(u8::from(self.motion_sync));
+        out.push(self.angle_tuning);
+        out.push(u8::from(self.angle_snapping));
+        out.push(u8::from(self.ripple_control));
+        out.push(self.level_colors.len() as u8);
+        for colour in &self.level_colors {
+            out.push(colour & 0x07);
         }
-        if self.glass_mode {
-            flags |= FLAG_GLASS_MODE;
+        out.push(self.tx_output_power);
+        out.push(self.battery_levels.len() as u8);
+        for level in &self.battery_levels {
+            out.extend_from_slice(&level.to_le_bytes());
         }
-        out[offsets::FLAGS] = flags;
-        out[offsets::ANGLE_TUNING] = self.angle_tuning;
-        out[offsets::SLEEP_TIME..offsets::SLEEP_TIME + 2]
-            .copy_from_slice(&self.sleep_time.to_le_bytes());
-        out[offsets::ONBOARD_STATUS] = self.onboard_status;
+        out.push(self.auto_tx_power);
+        out.push(self.onboard_status.len() as u8);
+        out.extend_from_slice(&self.onboard_status);
+        out.push(u8::from(self.glass_mode));
         out
     }
 
@@ -170,52 +161,125 @@ impl MouseParam {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::PayloadTooShort`] when fewer than
-    /// [`MOUSE_PARAM_LEN`] bytes are available and [`Error::InvalidValue`]
-    /// when an enumerated field carries an unknown value.
+    /// Returns [`Error::PayloadTooShort`] when the block ends early.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < MOUSE_PARAM_LEN {
-            return Err(Error::PayloadTooShort {
-                expected: MOUSE_PARAM_LEN,
-                actual: bytes.len(),
-            });
+        let mut cursor = Cursor::new(bytes);
+        let first = cursor.u16()?;
+        let polling_rate = cursor.u16()?;
+        let light_byte = cursor.u8()?;
+        let short_count = cursor.u8()?;
+        let mut short_levels = [0u16; DPI_STAGES];
+        if short_count > 0 {
+            for slot in &mut short_levels {
+                *slot = cursor.u16()?;
+            }
         }
-        let read_u16 = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
-        let mut dpi_stages = [0u16; DPI_STAGES];
-        for (index, stage) in dpi_stages.iter_mut().enumerate() {
-            *stage = read_u16(offsets::DPI_STAGES + index * 2);
+        let onboard = cursor.u8()?;
+        let power_mode = cursor.u8()?;
+        let combined = cursor.u32()?;
+        let long_count = cursor.u8()?;
+        let mut long_levels = [0u32; DPI_STAGES];
+        if long_count > 0 {
+            for slot in &mut long_levels {
+                *slot = cursor.u32()?;
+            }
         }
-        let mut dpi_colors = [Rgb::BLACK; DPI_STAGES];
-        for (index, colour) in dpi_colors.iter_mut().enumerate() {
-            let offset = offsets::DPI_COLORS + index * 3;
-            *colour = Rgb::new(bytes[offset], bytes[offset + 1], bytes[offset + 2]);
+        let lod = cursor.u8()?;
+        let delay_count = usize::from(cursor.u8()?);
+        let key_delays = cursor.take(delay_count)?.to_vec();
+        let motion_sync = cursor.u8()? != 0;
+        let angle_tuning = cursor.u8()?;
+        let angle_snapping = cursor.u8()? != 0;
+        let ripple_control = cursor.u8()? != 0;
+        let colour_count = usize::from(cursor.u8()?);
+        let level_colors = cursor.take(colour_count)?.to_vec();
+        let tx_output_power = cursor.u8()?;
+        let battery_count = usize::from(cursor.u8()?);
+        let mut battery_levels = Vec::with_capacity(battery_count);
+        for _ in 0..battery_count {
+            battery_levels.push(cursor.u16()?);
         }
-        let flags = bytes[offsets::FLAGS];
+        let auto_tx_power = cursor.u8()?;
+        let status_count = usize::from(cursor.u8()?);
+        let onboard_status = cursor.take(status_count)?.to_vec();
+        let glass_mode = cursor.u8()? != 0;
+
+        let split_xy = first == 0 && combined != 0;
+        let (cpi_x, cpi_y) = if split_xy {
+            ((combined & 0xFFFF) as u16, (combined >> 16) as u16)
+        } else {
+            (first, first)
+        };
+        let dpi_levels = if long_count == 0 {
+            let mut levels = [0u32; DPI_STAGES];
+            for (slot, value) in levels.iter_mut().zip(short_levels) {
+                *slot = u32::from(value);
+            }
+            levels
+        } else {
+            long_levels
+        };
+
         Ok(Self {
-            dpi_x: read_u16(offsets::DPI_X),
-            dpi_y: read_u16(offsets::DPI_Y),
-            dpi_stages,
-            dpi_colors,
-            polling_rate: read_u16(offsets::POLLING_RATE),
-            power_mode: PowerMode::from_u8(bytes[offsets::POWER_MODE]).ok_or(
-                Error::InvalidValue {
-                    field: "power_mode",
-                    value: i64::from(bytes[offsets::POWER_MODE]),
-                },
-            )?,
-            lod: Lod::from_u8(bytes[offsets::LOD]).ok_or(Error::InvalidValue {
-                field: "lod",
-                value: i64::from(bytes[offsets::LOD]),
-            })?,
-            key_delay: bytes[offsets::KEY_DELAY],
-            motion_sync: flags & FLAG_MOTION_SYNC != 0,
-            angle_snapping: flags & FLAG_ANGLE_SNAPPING != 0,
-            ripple_control: flags & FLAG_RIPPLE_CONTROL != 0,
-            glass_mode: flags & FLAG_GLASS_MODE != 0,
-            angle_tuning: bytes[offsets::ANGLE_TUNING],
-            sleep_time: read_u16(offsets::SLEEP_TIME),
-            onboard_status: bytes[offsets::ONBOARD_STATUS],
+            cpi_x,
+            cpi_y,
+            split_xy,
+            polling_rate,
+            light_byte,
+            dpi_levels,
+            onboard,
+            power_mode,
+            lod,
+            key_delays,
+            motion_sync,
+            angle_tuning,
+            angle_snapping,
+            ripple_control,
+            level_colors,
+            tx_output_power,
+            battery_levels,
+            auto_tx_power,
+            onboard_status,
+            glass_mode,
         })
+    }
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8]> {
+        let end = self.position + count;
+        let slice = self
+            .data
+            .get(self.position..end)
+            .ok_or(Error::PayloadTooShort {
+                expected: end,
+                actual: self.data.len(),
+            })?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 }
 
@@ -227,31 +291,48 @@ mod tests {
     fn default_round_trips() {
         let param = MouseParam::default();
         let bytes = param.to_bytes();
-        assert_eq!(bytes.len(), MOUSE_PARAM_LEN);
         assert_eq!(MouseParam::from_bytes(&bytes).expect("parses"), param);
     }
 
     #[test]
-    fn every_field_survives_a_round_trip() {
+    fn split_xy_round_trips() {
         let param = MouseParam {
-            dpi_x: 3200,
-            dpi_y: 1600,
-            dpi_stages: [100, 200, 300, 400, 500, 600, 700, 800],
-            dpi_colors: [Rgb::new(1, 2, 3); DPI_STAGES],
-            polling_rate: 500,
-            power_mode: PowerMode::GamingPlus,
-            lod: Lod::High,
-            key_delay: 12,
-            motion_sync: false,
-            angle_snapping: true,
-            ripple_control: false,
-            glass_mode: true,
-            angle_tuning: 7,
-            sleep_time: 900,
-            onboard_status: 0b1010_0101,
+            cpi_x: 3200,
+            cpi_y: 1600,
+            split_xy: true,
+            ..MouseParam::default()
         };
         let decoded = MouseParam::from_bytes(&param.to_bytes()).expect("parses");
         assert_eq!(decoded, param);
+        assert!(decoded.uses_split_xy());
+    }
+
+    #[test]
+    fn wide_levels_use_the_32_bit_table() {
+        let param = MouseParam {
+            dpi_levels: [50_000, 800, 1600, 3200, 0, 0, 0, 0],
+            ..MouseParam::default()
+        };
+        let bytes = param.to_bytes();
+        let decoded = MouseParam::from_bytes(&bytes).expect("parses");
+        assert_eq!(decoded.dpi_levels, param.dpi_levels);
+    }
+
+    #[test]
+    fn layout_matches_the_vendor_offsets() {
+        let param = MouseParam::default();
+        let bytes = param.to_bytes();
+        assert_eq!(&bytes[0..2], &800u16.to_le_bytes());
+        assert_eq!(&bytes[2..4], &1000u16.to_le_bytes());
+        assert_eq!(bytes[4], 0);
+        assert_eq!(bytes[5], DPI_STAGES as u8);
+        assert_eq!(&bytes[6..8], &400u16.to_le_bytes());
+        assert_eq!(bytes[22], 0);
+        assert_eq!(bytes[23], 2);
+        assert_eq!(&bytes[24..28], &[0, 0, 0, 0]);
+        assert_eq!(bytes[28], DPI_STAGES as u8);
+        assert_eq!(bytes[61], 0);
+        assert_eq!(bytes[62], DPI_STAGES as u8);
     }
 
     #[test]
@@ -259,19 +340,6 @@ mod tests {
         assert!(matches!(
             MouseParam::from_bytes(&[0u8; 10]),
             Err(Error::PayloadTooShort { .. })
-        ));
-    }
-
-    #[test]
-    fn unknown_enum_values_are_rejected() {
-        let mut bytes = MouseParam::default().to_bytes();
-        bytes[offsets::POWER_MODE] = 0x7F;
-        assert!(matches!(
-            MouseParam::from_bytes(&bytes),
-            Err(Error::InvalidValue {
-                field: "power_mode",
-                ..
-            })
         ));
     }
 }

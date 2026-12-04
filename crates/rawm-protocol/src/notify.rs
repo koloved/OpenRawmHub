@@ -9,7 +9,7 @@ pub const NOTIFY_CPI: u8 = 0x00;
 /// Polling rate changed.
 pub const NOTIFY_POLLING: u8 = 0x01;
 /// JSON device information chunk.
-pub const NOTIFY_JSON_INFO: u8 = 0x0C;
+pub const NOTIFY_INFO: u8 = 0x0C;
 /// Battery telemetry.
 pub const NOTIFY_BATTERY: u8 = 0x17;
 /// Receiver RSSI.
@@ -23,31 +23,24 @@ pub const NOTIFY_ONBOARD_INDEX: u8 = 0x22;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotifyEvent {
     /// The active CPI changed.
-    Cpi {
-        /// X CPI.
-        x: u16,
-        /// Y CPI.
-        y: u16,
-    },
+    Cpi(u32),
     /// The polling rate changed.
-    PollingRate(u16),
+    Polling(u16),
     /// A JSON information chunk.
-    JsonInfo(String),
-    /// Battery telemetry.
+    Info(String),
+    /// Battery telemetry; `percent` is already a percentage.
     Battery {
-        /// Pack voltage in millivolts.
-        millivolts: u16,
+        /// Charge level in percent.
+        percent: u8,
         /// Whether the device reports charging.
         charging: bool,
     },
     /// Receiver signal strength in dBm.
-    Rssi(i8),
-    /// Glass Mode changed.
-    GlassMode(bool),
+    Rssi(u8),
     /// The active onboard slot changed.
     OnboardIndex(u8),
     /// An event this build does not decode.
-    Unknown {
+    Other {
         /// Raw event kind.
         kind: u8,
         /// Raw payload after the kind byte.
@@ -60,14 +53,13 @@ impl NotifyEvent {
     #[must_use]
     pub const fn kind(&self) -> u8 {
         match self {
-            Self::Cpi { .. } => NOTIFY_CPI,
-            Self::PollingRate(_) => NOTIFY_POLLING,
-            Self::JsonInfo(_) => NOTIFY_JSON_INFO,
+            Self::Cpi(_) => NOTIFY_CPI,
+            Self::Polling(_) => NOTIFY_POLLING,
+            Self::Info(_) => NOTIFY_INFO,
             Self::Battery { .. } => NOTIFY_BATTERY,
             Self::Rssi(_) => NOTIFY_RSSI,
-            Self::GlassMode(_) => NOTIFY_GLASS_MODE,
             Self::OnboardIndex(_) => NOTIFY_ONBOARD_INDEX,
-            Self::Unknown { kind, .. } => *kind,
+            Self::Other { kind, .. } => *kind,
         }
     }
 }
@@ -79,12 +71,12 @@ impl NotifyEvent {
 /// Returns [`Error::PayloadTooShort`] when the payload is empty or truncated
 /// and [`Error::InvalidUtf8`] for a malformed JSON chunk.
 pub fn parse(payload: &[u8]) -> Result<NotifyEvent> {
-    let (&kind, rest) = payload.split_first().ok_or(Error::PayloadTooShort {
+    let (&kind, value) = payload.split_first().ok_or(Error::PayloadTooShort {
         expected: 1,
         actual: 0,
     })?;
     let need = |count: usize| -> Result<()> {
-        if rest.len() < count {
+        if value.len() < count {
             return Err(Error::PayloadTooShort {
                 expected: count + 1,
                 actual: payload.len(),
@@ -94,80 +86,67 @@ pub fn parse(payload: &[u8]) -> Result<NotifyEvent> {
     };
     match kind {
         NOTIFY_CPI => {
-            need(4)?;
-            Ok(NotifyEvent::Cpi {
-                x: u16::from_le_bytes([rest[0], rest[1]]),
-                y: u16::from_le_bytes([rest[2], rest[3]]),
-            })
+            need(2)?;
+            if value.len() >= 4 {
+                Ok(NotifyEvent::Cpi(u32::from_le_bytes([
+                    value[0], value[1], value[2], value[3],
+                ])))
+            } else {
+                Ok(NotifyEvent::Cpi(u32::from(u16::from_le_bytes([
+                    value[0], value[1],
+                ]))))
+            }
         }
         NOTIFY_POLLING => {
             need(2)?;
-            Ok(NotifyEvent::PollingRate(u16::from_le_bytes([
-                rest[0], rest[1],
+            Ok(NotifyEvent::Polling(u16::from_le_bytes([
+                value[0], value[1],
             ])))
         }
-        NOTIFY_JSON_INFO => {
-            let text = std::str::from_utf8(rest).map_err(|_| Error::InvalidUtf8)?;
-            Ok(NotifyEvent::JsonInfo(text.to_owned()))
+        NOTIFY_INFO => {
+            let text = std::str::from_utf8(value).map_err(|_| Error::InvalidUtf8)?;
+            Ok(NotifyEvent::Info(text.to_owned()))
         }
         NOTIFY_BATTERY => {
-            need(3)?;
+            need(1)?;
             Ok(NotifyEvent::Battery {
-                millivolts: u16::from_le_bytes([rest[0], rest[1]]),
-                charging: rest[2] != 0,
+                percent: value[0],
+                charging: value.get(1).is_some_and(|flag| *flag != 0),
             })
         }
         NOTIFY_RSSI => {
             need(1)?;
-            Ok(NotifyEvent::Rssi(rest[0] as i8))
-        }
-        NOTIFY_GLASS_MODE => {
-            need(1)?;
-            Ok(NotifyEvent::GlassMode(rest[0] != 0))
+            Ok(NotifyEvent::Rssi(value[0]))
         }
         NOTIFY_ONBOARD_INDEX => {
             need(1)?;
-            Ok(NotifyEvent::OnboardIndex(rest[0]))
+            Ok(NotifyEvent::OnboardIndex(value[0]))
         }
-        other => Ok(NotifyEvent::Unknown {
+        other => Ok(NotifyEvent::Other {
             kind: other,
-            data: rest.to_vec(),
+            data: value.to_vec(),
         }),
     }
 }
 
-/// Converts a single-cell LiPo voltage into a battery percentage.
+/// Converts a single-cell LiPo voltage into a percentage using the vendor
+/// battery table.
 ///
-/// The curve is a piecewise-linear approximation of a typical single-cell
-/// LiPo discharge profile and is clamped to `0..=100`.
+/// The table is ordered from full to empty; the returned value is the index of
+/// the first threshold the voltage still reaches, scaled to `0..=100`.
 #[must_use]
-pub fn battery_percent(millivolts: u16) -> u8 {
-    const CURVE: &[(u16, u8)] = &[
-        (3000, 0),
-        (3400, 10),
-        (3600, 30),
-        (3700, 50),
-        (3800, 70),
-        (3950, 85),
-        (4100, 95),
-        (4200, 100),
-    ];
-    let first = CURVE[0];
-    if millivolts <= first.0 {
-        return first.1;
+pub fn battery_percent(millivolts: u16, levels: &[u16]) -> u8 {
+    if levels.is_empty() {
+        return 0;
     }
-    for window in CURVE.windows(2) {
-        let (low_mv, low_pct) = window[0];
-        let (high_mv, high_pct) = window[1];
-        if millivolts <= high_mv {
-            let span_mv = u32::from(high_mv - low_mv);
-            let span_pct = u32::from(high_pct - low_pct);
-            let offset_mv = u32::from(millivolts - low_mv);
-            let delta = (offset_mv * span_pct + span_mv / 2) / span_mv;
-            return u8::try_from(u32::from(low_pct) + delta).unwrap_or(100);
+    let count = levels.len();
+    for (index, threshold) in levels.iter().enumerate() {
+        if millivolts >= *threshold {
+            let remaining = count - index;
+            return u8::try_from(remaining * 100 / count).unwrap_or(100);
         }
     }
-    100
+    0
 }
 
 #[cfg(test)]
@@ -176,46 +155,57 @@ mod tests {
 
     #[test]
     fn cpi_event() {
-        let event = parse(&[NOTIFY_CPI, 0x20, 0x03, 0x20, 0x03]).expect("parses");
-        assert_eq!(event, NotifyEvent::Cpi { x: 800, y: 800 });
+        assert_eq!(
+            parse(&[NOTIFY_CPI, 0x20, 0x03]).expect("parses"),
+            NotifyEvent::Cpi(800)
+        );
+        assert_eq!(
+            parse(&[NOTIFY_CPI, 0x40, 0x1F, 0x00, 0x00]).expect("parses"),
+            NotifyEvent::Cpi(8000)
+        );
     }
 
     #[test]
-    fn battery_event() {
-        let event = parse(&[NOTIFY_BATTERY, 0x9C, 0x0F, 0x01]).expect("parses");
+    fn battery_event_is_a_percentage() {
         assert_eq!(
-            event,
+            parse(&[NOTIFY_BATTERY, 85, 1]).expect("parses"),
             NotifyEvent::Battery {
-                millivolts: 3996,
+                percent: 85,
                 charging: true
             }
         );
     }
 
     #[test]
-    fn rssi_is_signed() {
-        let event = parse(&[NOTIFY_RSSI, 0xD8]).expect("parses");
-        assert_eq!(event, NotifyEvent::Rssi(-40));
+    fn polling_and_rssi_events() {
+        assert_eq!(
+            parse(&[NOTIFY_POLLING, 0xE8, 0x03]).expect("parses"),
+            NotifyEvent::Polling(1000)
+        );
+        assert_eq!(
+            parse(&[NOTIFY_RSSI, 0xD8]).expect("parses"),
+            NotifyEvent::Rssi(0xD8)
+        );
     }
 
     #[test]
-    fn json_info_event() {
-        let mut payload = vec![NOTIFY_JSON_INFO];
-        payload.extend_from_slice(br#"{"model":"SA-MH01"}"#);
+    fn info_chunk_is_text() {
+        let mut payload = vec![NOTIFY_INFO];
+        payload.extend_from_slice(br#"{"r":"1.7.2"}"#);
         assert_eq!(
             parse(&payload).expect("parses"),
-            NotifyEvent::JsonInfo(r#"{"model":"SA-MH01"}"#.to_owned())
+            NotifyEvent::Info(r#"{"r":"1.7.2"}"#.to_owned())
         );
     }
 
     #[test]
     fn unknown_kind_is_preserved() {
-        let event = parse(&[0x7E, 0x01, 0x02]).expect("parses");
+        let event = parse(&[0x7E, 0x01]).expect("parses");
         assert_eq!(
             event,
-            NotifyEvent::Unknown {
+            NotifyEvent::Other {
                 kind: 0x7E,
-                data: vec![0x01, 0x02]
+                data: vec![0x01]
             }
         );
         assert_eq!(event.kind(), 0x7E);
@@ -231,15 +221,18 @@ mod tests {
     }
 
     #[test]
-    fn battery_curve_is_monotonic() {
+    fn battery_table_is_monotonic() {
+        let levels = [
+            4100u16, 4020, 3900, 3790, 3720, 3670, 3630, 3610, 3560, 3480, 3200,
+        ];
         let mut previous = 0;
-        for millivolts in (2900..=4300).step_by(10) {
-            let percent = battery_percent(millivolts);
+        for millivolts in (3100..=4200).step_by(10) {
+            let percent = battery_percent(millivolts, &levels);
             assert!(percent >= previous, "{millivolts} mV regressed");
             assert!(percent <= 100);
             previous = percent;
         }
-        assert_eq!(battery_percent(2900), 0);
-        assert_eq!(battery_percent(4300), 100);
+        assert_eq!(battery_percent(4200, &levels), 100);
+        assert_eq!(battery_percent(3100, &levels), 0);
     }
 }

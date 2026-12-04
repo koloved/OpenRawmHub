@@ -110,7 +110,7 @@ pub struct DeviceSnapshot {
     /// Whether the device reports charging.
     pub charging: bool,
     /// Receiver RSSI, when known.
-    pub rssi: Option<i8>,
+    pub rssi: Option<u8>,
     /// Active X DPI.
     pub dpi_x: u16,
     /// Active Y DPI.

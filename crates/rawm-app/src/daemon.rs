@@ -153,7 +153,7 @@ impl Daemon {
             }
         };
         for info in devices {
-            if !info.is_rawm() || info.model().is_none() {
+            if !info.is_rawm() || !info.is_vendor_collection() || info.model().is_none() {
                 continue;
             }
             if self
@@ -291,10 +291,11 @@ impl Daemon {
             }
             TrayCommand::SwitchDpi(stage) => {
                 if let Some(session) = self.sessions.first_mut() {
-                    let mut param = session.param;
-                    let index = usize::from(stage).min(param.dpi_stages.len() - 1);
-                    param.dpi_x = param.dpi_stages[index];
-                    param.dpi_y = param.dpi_stages[index];
+                    let mut param = session.param.clone();
+                    let index = usize::from(stage).min(param.dpi_levels.len() - 1);
+                    let cpi = u16::try_from(param.dpi_levels[index]).unwrap_or(param.cpi_x);
+                    param.cpi_x = cpi;
+                    param.cpi_y = cpi;
                     if let Err(error) = session.write_param(param) {
                         log::warn!("DPI switch failed: {error}");
                     }
@@ -326,7 +327,7 @@ impl Daemon {
             }
             // Auto-profile switches write to device RAM only: `0x34` is never
             // sent here, so the onboard flash profile is preserved.
-            if let Some(param) = profile.mouse
+            if let Some(param) = profile.mouse.clone()
                 && let Err(error) = session.write_param(param)
             {
                 log::warn!("cannot apply parameters: {error}");
@@ -389,13 +390,13 @@ impl Daemon {
                 dpi_x,
                 dpi_y,
             } => self.with_session(&device, |session| {
-                let mut param = session.param;
-                param.dpi_x = dpi_x;
-                param.dpi_y = dpi_y;
+                let mut param = session.param.clone();
+                param.cpi_x = dpi_x;
+                param.cpi_y = dpi_y;
                 session.write_param(param)
             }),
             Request::SetPollingRate { device, rate } => self.with_session(&device, |session| {
-                let mut param = session.param;
+                let mut param = session.param.clone();
                 param.polling_rate = rate;
                 session.write_param(param)
             }),

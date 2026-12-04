@@ -467,20 +467,19 @@ impl App {
                     name,
                     device.model_id.clone(),
                 );
-                profile.mouse = Some(rawm_protocol::mouse::MouseParam {
-                    dpi_x: self.dpi_x,
-                    dpi_y: self.dpi_y,
+                let param = rawm_protocol::mouse::MouseParam {
+                    cpi_x: self.dpi_x,
+                    cpi_y: self.dpi_y,
                     polling_rate: self.polling,
-                    lod: self.lod,
+                    lod: self.lod.as_u8(),
                     motion_sync: self.motion_sync,
                     ripple_control: self.ripple,
                     angle_snapping: self.angle_snap,
                     glass_mode: self.glass,
                     angle_tuning: self.angle_tuning,
-                    sleep_time: self.sleep_time,
-                    key_delay: self.key_delay,
                     ..rawm_protocol::mouse::MouseParam::default()
-                });
+                };
+                profile.mouse = Some(param);
                 profile.buttons = Some(self.buttons);
                 self.send(Request::SaveProfile {
                     profile: Box::new(profile),
