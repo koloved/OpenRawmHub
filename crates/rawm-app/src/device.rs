@@ -110,6 +110,9 @@ impl DeviceSession {
     }
 
     fn query_once(&mut self) -> Result<()> {
+        // A previous answer must not be mistaken for this one.
+        self.info_text.clear();
+        self.reassembler.clear();
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())

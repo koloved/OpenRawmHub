@@ -29,6 +29,8 @@ pub struct Args {
     pub status: bool,
     /// Enumerate HID interfaces and run a read-only query.
     pub probe: bool,
+    /// Run the reversible RAM-only write test.
+    pub write_test: bool,
 }
 
 impl Default for Args {
@@ -40,6 +42,7 @@ impl Default for Args {
             debug: false,
             status: false,
             probe: false,
+            write_test: false,
         }
     }
 }
@@ -68,6 +71,7 @@ impl Args {
                 "--debug" => args.debug = true,
                 "--status" => args.status = true,
                 "--probe" => args.probe = true,
+                "--write-test" => args.write_test = true,
                 "--help" | "-h" => return Err(help_text()),
                 "--version" | "-V" => return Err(version_text()),
                 other => return Err(format!("unknown argument: {other}\n\n{}", help_text())),
@@ -103,6 +107,7 @@ pub fn help_text() -> String {
            --debug       Enable debug logging and the debug tab\n\
            --status      Print the daemon state as JSON and exit\n\
            --probe       Enumerate HID interfaces and run a read-only query\n\
+           --write-test  Run the reversible RAM-only write test\n\
            -h, --help    Print this help\n\
            -V, --version Print the version\n",
         env!("CARGO_PKG_VERSION")

@@ -90,6 +90,74 @@ impl Default for MouseParam {
 }
 
 impl MouseParam {
+    /// Builds a parameter block from the device information object.
+    ///
+    /// Used to write back the values the device reported, so a RAM-only write
+    /// never changes anything the user did not ask for.
+    #[must_use]
+    pub fn from_info(info: &crate::info::DeviceInfo) -> Self {
+        let mut param = Self::default();
+        if let Some(cpi) = info.cpi {
+            param.cpi_x = u16::try_from(cpi).unwrap_or(param.cpi_x);
+            param.cpi_y = param.cpi_x;
+        }
+        if let Some(polling) = info.polling {
+            param.polling_rate = u16::try_from(polling).unwrap_or(param.polling_rate);
+        }
+        if let Some(light) = info.light {
+            param.light_byte = u8::try_from(light).unwrap_or(param.light_byte);
+        }
+        if info.cpi_levels.is_some() {
+            param.dpi_levels = info.dpi_stages();
+        }
+        if let Some(onboard) = info.ob {
+            param.onboard = u8::try_from(onboard).unwrap_or(param.onboard);
+        }
+        if let Some(power) = info.pm {
+            param.power_mode = u8::try_from(power).unwrap_or(param.power_mode);
+        }
+        if let Some(lod) = info.lod {
+            param.lod = u8::try_from(lod).unwrap_or(param.lod);
+        }
+        if let Some(delays) = &info.kd {
+            param.key_delays = delays
+                .iter()
+                .filter_map(|delay| u8::try_from(*delay).ok())
+                .collect();
+        }
+        if let Some(motion) = info.ms {
+            param.motion_sync = motion != 0;
+        }
+        if let Some(tuning) = info.at {
+            param.angle_tuning = u8::try_from(tuning).unwrap_or(param.angle_tuning);
+        }
+        if let Some(snapping) = info.as_ {
+            param.angle_snapping = snapping != 0;
+        }
+        if let Some(ripple) = info.rctrl {
+            param.ripple_control = ripple != 0;
+        }
+        if let Some(colours) = &info.cpi_level_colors {
+            param.level_colors = colours
+                .iter()
+                .filter_map(|colour| u8::try_from(*colour).ok())
+                .collect();
+        }
+        if let Some(power) = info.top {
+            param.tx_output_power = u8::try_from(power).unwrap_or(param.tx_output_power);
+        }
+        if let Some(power) = info.atp {
+            param.auto_tx_power = u8::try_from(power).unwrap_or(param.auto_tx_power);
+        }
+        if let Some(status) = &info.ocs {
+            param.onboard_status = status
+                .iter()
+                .filter_map(|flag| u8::try_from(*flag).ok())
+                .collect();
+        }
+        param
+    }
+
     /// Returns `true` when X and Y differ and split mode is enabled.
     #[must_use]
     pub const fn uses_split_xy(&self) -> bool {

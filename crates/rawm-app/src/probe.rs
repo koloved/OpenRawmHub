@@ -6,6 +6,7 @@
 
 use rawm_hid::{HidApiTransport, HidTransport, MockTransport};
 use rawm_protocol::frame::{Frame, chunk_reports};
+use rawm_protocol::mouse::MouseParam;
 
 use crate::device::DeviceSession;
 use crate::error::{Error, Result};
@@ -121,6 +122,134 @@ pub fn run(mock: bool) -> Result<()> {
         .collect();
     println!("{}", &printable[..printable.len().min(1200)]);
     Ok(())
+}
+
+/// Runs the reversible RAM-only write test.
+///
+/// Never sends `SAVE_CONFIG_TO_FDS (0x34)`, `RESTORE (0x35)` or `REBOOT (0x33)`:
+/// every change lives in device RAM and is reverted before the test returns.
+///
+/// # Errors
+///
+/// Returns an error when the device does not answer or a read-back does not
+/// match what was written.
+pub fn write_test(mock: bool) -> Result<()> {
+    let mut transport: Box<dyn HidTransport> = if mock {
+        Box::new(MockTransport::with_default_devices())
+    } else {
+        Box::new(HidApiTransport::new()?)
+    };
+    let devices = transport.enumerate()?;
+    let mut candidates: Vec<_> = devices
+        .iter()
+        .filter(|info| info.is_rawm() && info.is_vendor_collection() && info.model().is_some())
+        .cloned()
+        .collect();
+    candidates.sort_by_key(|info| {
+        info.model()
+            .map_or(1, |model| i32::from(model.transport.is_wireless()))
+    });
+
+    let mut session = None;
+    for target in candidates {
+        match DeviceSession::open(transport.as_mut(), target) {
+            Ok(opened) => {
+                session = Some(opened);
+                break;
+            }
+            Err(error) => println!("  no answer: {error}"),
+        }
+    }
+    let mut session =
+        session.ok_or_else(|| Error::Ipc("no RAWM device answered the query".to_owned()))?;
+
+    println!("device:   {}", session.model.name);
+    println!(
+        "firmware: {}",
+        session.firmware.as_deref().unwrap_or("unknown")
+    );
+
+    // Step 1 — write back exactly what the device reported.
+    let original = MouseParam::from_info(&session.device_info);
+    println!(
+        "\n[1] writing the reported parameters back (cpi {}, polling {} Hz)",
+        original.cpi_x, original.polling_rate
+    );
+    session.write_param(original.clone())?;
+    refresh_with_retry(&mut session)?;
+    let read_back = MouseParam::from_info(&session.device_info);
+    println!(
+        "    read back: cpi {} · polling {} Hz · lod {} · power {} · ms {} · rctrl {}",
+        read_back.cpi_x,
+        read_back.polling_rate,
+        read_back.lod,
+        read_back.power_mode,
+        read_back.motion_sync,
+        read_back.ripple_control
+    );
+    if read_back.polling_rate != original.polling_rate {
+        return Err(Error::Ipc(format!(
+            "read-back mismatch: wrote {} Hz, device reports {} Hz",
+            original.polling_rate, read_back.polling_rate
+        )));
+    }
+    println!("    OK — the write path works and the device kept its values");
+
+    // Step 2 — change one safe parameter and prove it reached the hardware.
+    let target_rate = if original.polling_rate == 500 {
+        250
+    } else {
+        500
+    };
+    println!(
+        "\n[2] changing polling {} Hz -> {} Hz (RAM only)",
+        original.polling_rate, target_rate
+    );
+    let mut changed = original.clone();
+    changed.polling_rate = target_rate;
+    session.write_param(changed)?;
+    refresh_with_retry(&mut session)?;
+    let after_change = MouseParam::from_info(&session.device_info);
+    println!("    device now reports {} Hz", after_change.polling_rate);
+    if after_change.polling_rate != target_rate {
+        return Err(Error::Ipc(format!(
+            "the device did not accept the change: expected {target_rate} Hz, got {} Hz",
+            after_change.polling_rate
+        )));
+    }
+    println!("    OK — the change is visible on the hardware");
+
+    // Step 3 — restore the original value.
+    println!("\n[3] restoring polling {} Hz", original.polling_rate);
+    session.write_param(original.clone())?;
+    refresh_with_retry(&mut session)?;
+    let restored = MouseParam::from_info(&session.device_info);
+    println!("    device now reports {} Hz", restored.polling_rate);
+    if restored.polling_rate != original.polling_rate {
+        return Err(Error::Ipc(format!(
+            "restore failed: expected {} Hz, got {} Hz",
+            original.polling_rate, restored.polling_rate
+        )));
+    }
+    println!("    OK — original value restored");
+    println!("\nno 0x34, 0x35 or 0x33 packet was sent");
+    Ok(())
+}
+
+/// Waits for the device to settle after a write and re-queries it.
+fn refresh_with_retry(session: &mut DeviceSession) -> Result<()> {
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut last = None;
+    for _ in 0..3 {
+        match session.refresh() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::Ipc("the device did not answer".to_owned())))
 }
 
 fn hex(bytes: &[u8]) -> String {

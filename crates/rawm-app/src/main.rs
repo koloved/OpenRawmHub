@@ -63,6 +63,9 @@ fn run(args: Args) -> error::Result<()> {
     if args.probe {
         return probe::run(args.mock);
     }
+    if args.write_test {
+        return probe::write_test(args.mock);
+    }
     match args.mode {
         Mode::Daemon => daemon::Daemon::new(args)?.run(),
         Mode::Ui => ui::run(args.mock, args.debug),

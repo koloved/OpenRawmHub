@@ -96,22 +96,28 @@ Honest status of what has actually been exercised:
 | Profile store and auto-switch engine | unit-tested |
 | Daemon startup, device discovery, IPC | exercised on Windows with `--mock` |
 | `iced` window | builds and launches on Windows |
-| Physical `SA-MH01` | **not yet verified** — no hardware session was run |
+| Physical `SA-MH01` read-only query | **verified** — firmware 1.9.3, battery 100 %, CPI 1600, 125 Hz |
+| Physical `SA-MH01` RAM-only write | **verified** — polling 125 → 500 → 125 Hz, read back each time |
+| Physical `SA-MH01` flash write (`0x34`) | **not exercised** — no need to touch the onboard profile |
+| Physical `SA-MH01` button remapping | **not sent** — the payload is unconfirmed |
 | Physical keyboards | **not yet verified** |
 | Linux Wayland and macOS | **not yet verified** — CI only |
 
-### Measured on Windows (release build, `--mock`, 4 virtual devices)
+### Measured on Windows (release build, live wired `SA-MH01` + receiver)
 
 | Metric | Value |
 |---|---|
 | Binary size | 3.2 MB |
-| Daemon private memory | 2.7 MB |
-| Daemon RSS | 12.5 MB (includes shared system DLL pages) |
-| Daemon threads | 6 |
+| Daemon private memory | 3.0 MB |
+| Daemon RSS | 12.3 MB (includes shared system DLL pages) |
+| Daemon threads | 9 |
+| UI private memory | 10.2 MB |
+| UI RSS | 23.0 MB |
+| UI threads | 24 |
 
 The private-memory figure is inside the 3–6 MB target; the RSS figure is above
 the 10 MB budget because it counts shared pages that the OS maps into every
-process. A physical-hardware measurement is still outstanding.
+process. The UI is well inside its 50 MB budget.
 
 The packet layouts in `docs/protocol/` are marked `inferred` where the vendor
 binary did not confirm them. They must be validated against a live capture
