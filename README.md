@@ -7,6 +7,8 @@ OpenRawmHub replaces the proprietary `RAWMHUB.exe` without Electron or WebView
 overhead: a small background daemon owns the HID connection and the system tray,
 and a separate GUI process is started only when you open the settings window.
 
+![OpenRawmHub settings window](docs/screenshot.png)
+
 ## Highlights
 
 - **Single binary, three roles** — no flags focuses an existing window or starts

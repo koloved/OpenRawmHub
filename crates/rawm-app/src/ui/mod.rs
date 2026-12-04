@@ -640,9 +640,6 @@ impl App {
         .spacing(2);
 
         let device = self.state.devices.get(self.selected);
-        let device_label = device
-            .map(|device| device.model_name.clone())
-            .unwrap_or_else(|| self.t("device.none").to_owned());
         let battery = device
             .and_then(|device| device.battery_percent)
             .map(|percent| format!("{percent}%"))
@@ -651,13 +648,7 @@ impl App {
             .and_then(|device| device.firmware.clone())
             .unwrap_or_else(|| "—".to_owned());
 
-        let status = row![
-            text(device_label).size(13),
-            text(format!("{}: {battery}", self.t("device.battery"))).size(12),
-            text(format!("{}: {firmware}", self.t("device.firmware"))).size(12),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center);
+        let status = text(format!("{battery} · FW {firmware}")).size(12);
 
         let refresh = button(text(self.t("label.refresh")).size(12))
             .on_press(Message::Refresh)
@@ -684,7 +675,7 @@ impl App {
         };
 
         row![title, hspace(), picker, status, refresh]
-            .spacing(16)
+            .spacing(12)
             .align_y(Alignment::Center)
             .into()
     }
@@ -783,9 +774,9 @@ impl App {
             .spacing(8),
         );
 
-        column![dpi, row![polling, lod].spacing(12), toggles, tuning]
-            .spacing(12)
-            .into()
+        let left = column![dpi, tuning].spacing(12);
+        let right = column![polling, lod, toggles].spacing(12);
+        row![left, right].spacing(12).into()
     }
 
     fn buttons_tab(&self) -> Element<'_, Message> {
