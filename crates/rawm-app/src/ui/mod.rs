@@ -12,7 +12,9 @@ use iced::widget::{
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Task, Theme, border, theme,
 };
-use rawm_profiles::{AppConfig, Language, Profile, Theme as ThemeChoice};
+use rawm_profiles::{
+    AppConfig, Language, Profile, Rule, RuleProfile, Theme as ThemeChoice, TriggerMode,
+};
 use rawm_protocol::buttons::{Action, MouseButton, MouseKeyMap};
 use rawm_protocol::capability::Lod;
 
@@ -166,6 +168,33 @@ impl fmt::Display for DeviceOption {
     }
 }
 
+/// A trigger mode choice that can be rendered by `pick_list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerOption(pub TriggerMode);
+
+impl fmt::Display for TriggerOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self.0 {
+            TriggerMode::WhileProcessRunning => "While running",
+            TriggerMode::FocusBased => "On focus",
+        };
+        formatter.write_str(text)
+    }
+}
+
+/// A profile choice that can be rendered by `pick_list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileOption {
+    id: Option<String>,
+    label: String,
+}
+
+impl fmt::Display for ProfileOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.label)
+    }
+}
+
 /// UI messages.
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -233,6 +262,24 @@ pub enum Message {
     Notifications(bool),
     /// Auto-profiles were paused or resumed.
     Pause(bool),
+    /// The auto-profile master switch was toggled.
+    AutoProfiles(bool),
+    /// The default profile was selected.
+    DefaultProfile(ProfileOption),
+    /// The new rule name changed.
+    RuleName(String),
+    /// The new rule application changed.
+    RuleExe(String),
+    /// The new rule trigger changed.
+    RuleTrigger(TriggerOption),
+    /// The new rule profile changed.
+    RuleProfile(ProfileOption),
+    /// A rule was added.
+    AddRule,
+    /// A rule was deleted.
+    DeleteRule(String),
+    /// A rule was enabled or disabled.
+    ToggleRule(String),
 }
 
 /// The application state.
@@ -263,6 +310,10 @@ pub struct App {
     light_mode: u8,
     color_hex: String,
     profile_name: String,
+    rule_name: String,
+    rule_exe: String,
+    rule_trigger: TriggerMode,
+    rule_profile: Option<String>,
     mock: bool,
 }
 
@@ -297,6 +348,10 @@ impl App {
             light_mode: 1,
             color_hex: "#1E90FF".to_owned(),
             profile_name: String::new(),
+            rule_name: String::new(),
+            rule_exe: String::new(),
+            rule_trigger: TriggerMode::WhileProcessRunning,
+            rule_profile: None,
             mock,
         };
         if debug {
@@ -476,8 +531,70 @@ impl App {
                 self.config.auto_profiles_paused = value;
                 self.persist();
             }
+            Message::AutoProfiles(value) => {
+                self.config.auto_profiles_enabled = value;
+                self.persist();
+            }
+            Message::DefaultProfile(option) => {
+                self.config.auto_profiles_default = option.id;
+                self.persist();
+            }
+            Message::RuleName(value) => self.rule_name = value,
+            Message::RuleExe(value) => self.rule_exe = value,
+            Message::RuleTrigger(option) => self.rule_trigger = option.0,
+            Message::RuleProfile(option) => self.rule_profile = option.id,
+            Message::AddRule => self.add_rule(),
+            Message::DeleteRule(id) => {
+                self.config.rules.retain(|rule| rule.id != id);
+                self.persist();
+            }
+            Message::ToggleRule(id) => {
+                if let Some(rule) = self.config.rules.iter_mut().find(|rule| rule.id == id) {
+                    rule.enabled = !rule.enabled;
+                }
+                self.persist();
+            }
         }
         Task::none()
+    }
+
+    fn add_rule(&mut self) {
+        let exe = self.rule_exe.trim().to_owned();
+        if exe.is_empty() {
+            self.status = "application is required".to_owned();
+            return;
+        }
+        let name = if self.rule_name.trim().is_empty() {
+            exe.clone()
+        } else {
+            self.rule_name.trim().to_owned()
+        };
+        let profile_id = self
+            .rule_profile
+            .clone()
+            .or_else(|| self.profiles.first().map(|profile| profile.id.clone()));
+        let mut bindings = Vec::new();
+        if let Some(profile_id) = profile_id {
+            let model_id = self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+                .map(|profile| profile.model_id.clone())
+                .unwrap_or_default();
+            bindings.push(RuleProfile {
+                model_id,
+                profile_id,
+            });
+        }
+        self.config.rules.push(Rule::new(
+            name,
+            exe,
+            self.rule_trigger,
+            bindings.into_iter().next(),
+        ));
+        self.rule_name.clear();
+        self.rule_exe.clear();
+        self.persist();
     }
 
     fn persist(&mut self) {
@@ -819,9 +936,103 @@ impl App {
             .spacing(10),
         );
 
-        column![theme_picker, language, behaviour]
+        column![theme_picker, language, behaviour, self.auto_profiles_card()]
             .spacing(12)
             .into()
+    }
+
+    fn profile_options(&self, include_none: bool) -> Vec<ProfileOption> {
+        let mut options = Vec::new();
+        if include_none {
+            options.push(ProfileOption {
+                id: None,
+                label: self.t("label.none").to_owned(),
+            });
+        }
+        for profile in &self.profiles {
+            options.push(ProfileOption {
+                id: Some(profile.id.clone()),
+                label: profile.name.clone(),
+            });
+        }
+        options
+    }
+
+    fn auto_profiles_card(&self) -> Element<'_, Message> {
+        let default_options = self.profile_options(true);
+        let default_selected = default_options
+            .iter()
+            .find(|option| option.id == self.config.auto_profiles_default)
+            .cloned();
+
+        let mut rules = column![].spacing(8);
+        if self.config.rules.is_empty() {
+            rules = rules.push(text(self.t("label.no_rules")).size(12));
+        }
+        for rule in &self.config.rules {
+            let delete_id = rule.id.clone();
+            let toggle_id = rule.id.clone();
+            rules = rules.push(
+                row![
+                    text(rule.name.clone()).size(13),
+                    text(rule.app.exe.clone()).size(11),
+                    hspace(),
+                    button(text(if rule.enabled { "On" } else { "Off" }).size(11))
+                        .on_press(Message::ToggleRule(toggle_id))
+                        .padding(Padding::from([4, 10])),
+                    button(text(self.t("label.delete")).size(11))
+                        .on_press(Message::DeleteRule(delete_id))
+                        .padding(Padding::from([4, 10])),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let rule_options = self.profile_options(false);
+        let rule_selected = rule_options
+            .iter()
+            .find(|option| option.id == self.rule_profile)
+            .cloned();
+
+        let form = column![
+            text_input(self.t("label.rule_name"), &self.rule_name).on_input(Message::RuleName),
+            text_input(self.t("label.rule_exe"), &self.rule_exe).on_input(Message::RuleExe),
+            row![
+                pick_list(
+                    vec![
+                        TriggerOption(TriggerMode::WhileProcessRunning),
+                        TriggerOption(TriggerMode::FocusBased),
+                    ],
+                    Some(TriggerOption(self.rule_trigger)),
+                    Message::RuleTrigger,
+                ),
+                pick_list(rule_options, rule_selected, Message::RuleProfile),
+                button(text(self.t("label.add_rule")).size(12))
+                    .on_press(Message::AddRule)
+                    .padding(Padding::from([6, 12])),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        card(
+            self.t("label.auto_profiles"),
+            column![
+                toggle_row(
+                    self.t("label.auto_profiles"),
+                    self.config.auto_profiles_enabled,
+                    Message::AutoProfiles(!self.config.auto_profiles_enabled)
+                ),
+                text(self.t("label.default_profile")).size(12),
+                pick_list(default_options, default_selected, Message::DefaultProfile),
+                text(self.t("label.rules")).size(12),
+                rules,
+                form,
+            ]
+            .spacing(10),
+        )
     }
 
     fn debug_tab(&self) -> Element<'_, Message> {

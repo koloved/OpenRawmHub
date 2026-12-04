@@ -228,6 +228,31 @@ pub struct Rule {
     pub profiles: Vec<RuleProfile>,
 }
 
+impl Rule {
+    /// Builds a rule with a generated identifier.
+    ///
+    /// The identifier is `<slug>-<unix seconds>`, which keeps it unique even
+    /// when two rules share a name.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        exe: impl Into<String>,
+        trigger: TriggerMode,
+        binding: Option<RuleProfile>,
+    ) -> Self {
+        let name = name.into();
+        let id = format!("{}-{}", slugify(&name), unix_now());
+        Self {
+            id,
+            name,
+            enabled: true,
+            trigger,
+            app: AppMatch::from_exe(exe),
+            profiles: binding.into_iter().collect(),
+        }
+    }
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -396,5 +421,29 @@ mod tests {
         let json = serde_json::to_string(&profile).expect("serialize");
         let decoded: Profile = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, profile);
+    }
+
+    #[test]
+    fn rule_new_generates_a_stable_identifier() {
+        let rule = Rule::new(
+            "Gaming Mode",
+            "C:\\Games\\cs2.exe",
+            TriggerMode::FocusBased,
+            Some(RuleProfile {
+                model_id: "sa-mh01-wired".to_owned(),
+                profile_id: "gaming".to_owned(),
+            }),
+        );
+        assert!(rule.id.starts_with("gaming-mode-"));
+        assert!(rule.enabled);
+        assert_eq!(rule.trigger, TriggerMode::FocusBased);
+        assert_eq!(rule.profiles.len(), 1);
+        assert!(rule.app.matches(&AppIdentity::from_exe("cs2")));
+    }
+
+    #[test]
+    fn rule_new_without_binding_has_no_profiles() {
+        let rule = Rule::new("Empty", "app", TriggerMode::WhileProcessRunning, None);
+        assert!(rule.profiles.is_empty());
     }
 }
