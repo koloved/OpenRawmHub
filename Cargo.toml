@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rawm-protocol",
+    "crates/rawm-hid",
+    "crates/rawm-profiles",
+    "crates/rawm-platform",
+    "crates/rawm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/koloved/OpenRawmHub"
+authors = ["OpenRawmHub contributors"]
+
+[workspace.dependencies]
+rawm-protocol = { path = "crates/rawm-protocol" }
+rawm-hid = { path = "crates/rawm-hid" }
+rawm-profiles = { path = "crates/rawm-profiles" }
+rawm-platform = { path = "crates/rawm-platform" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+log = "0.4"
+
+# Release tuning mandated by SPEC.md section 2.1 / AGENTS.md section 5.3.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# `hidapi` compiles a small C shim. MSVC rejects `-Z7` for that shim on this
+# toolchain, so debug info is disabled for the dependency only; our own crates
+# keep full debug info.
+[profile.dev.package.hidapi]
+debug = false
+
+

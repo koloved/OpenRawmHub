@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev \
+            libwayland-dev libxkbcommon-x11-dev
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace
+      - name: cargo build (release)
+        run: cargo build --workspace --release
+
+  dependency-guard:
+    name: dependency guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev \
+            libwayland-dev libxkbcommon-x11-dev
+      - name: No wgpu in the dependency graph
+        run: |
+          cargo tree --workspace -e normal > tree.txt
+          if grep -q 'wgpu' tree.txt; then
+            echo '::error::wgpu must not appear in the dependency graph'
+            grep 'wgpu' tree.txt
+            exit 1
+          fi
+      - name: No libusb on Linux
+        run: |
+          if grep -q 'libusb' tree.txt; then
+            echo '::error::libusb must not appear in the Linux dependency graph'
+            grep 'libusb' tree.txt
+            exit 1
+          fi
+      - name: No multi-threaded tokio in the daemon
+        run: |
+          if grep -q 'tokio v' tree.txt; then
+            echo '::error::tokio must not appear in the dependency graph'
+            exit 1
+          fi
+

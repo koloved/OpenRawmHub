@@ -1,0 +1,39 @@
+# Local specification
+SPEC.md
+spec.md
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Packaging & build artifacts
+/dist/
+*.deb
+*.rpm
+*.AppImage
+*.dmg
+*.app/
+*.msi
+*.exe
+!packaging/**/*.exe
+
+# Protocol captures & debug logs
+*.pcap
+*.pcapng
+*.log
+
+# OS files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

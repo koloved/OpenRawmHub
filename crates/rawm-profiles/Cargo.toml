@@ -1,0 +1,15 @@
+[package]
+name = "rawm-profiles"
+description = "Atomic JSON profile storage and deterministic auto-switch rule engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rawm-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+

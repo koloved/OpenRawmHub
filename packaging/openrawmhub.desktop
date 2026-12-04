@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenRawmHub
+Comment=Configure RAWM mice and keyboards
+Exec=openrawmhub
+Icon=openrawmhub
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=mouse;keyboard;rawm;dpi;
+StartupWMClass=openrawmhub
+
