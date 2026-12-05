@@ -1,22 +1,33 @@
 //! The background service: tray, HID sessions, IPC and the auto-profile engine.
 
+use std::collections::VecDeque;
+use std::process::Child;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use rawm_hid::{HidApiTransport, HidTransport, HotplugEvent, HotplugWatcher, MockTransport};
-use rawm_platform::{AppPaths, InstanceLock, Tray, TrayCommand, WatchEvent, Watcher};
+use rawm_platform::{
+    AppPaths, InstanceLock, Tray, TrayCommand, TrayState, WatchEvent, Watcher,
+    focus_existing_window,
+};
 use rawm_profiles::{AppConfig, Engine, EngineInput, Profile, ProfileStore, SwitchDecision};
 
 use crate::cli::Args;
 use crate::device::{DeviceSession, FLASH_DEBOUNCE};
 use crate::error::{Error, Result};
-use crate::ipc::{DaemonState, Request, Response, Server, Stream};
+use crate::ipc::{DaemonState, PacketLogEntry, Request, Response, Server, Stream};
 
-/// How often the daemon wakes up to poll the tray and the devices.
+/// How often the daemon wakes up to service the Win32 message queue / devices.
+#[cfg(windows)]
+const TICK: Duration = Duration::from_millis(50);
+#[cfg(not(windows))]
 const TICK: Duration = Duration::from_millis(250);
 
 /// Name of the single-instance lock.
 const LOCK_NAME: &str = "openrawmhub-daemon";
+
+/// Maximum HID packet log entries kept in RAM for the Debug tab.
+const MAX_PACKET_LOG: usize = 250;
 
 enum DaemonEvent {
     Ipc(Request, Sender<Response>),
@@ -30,9 +41,12 @@ pub struct Daemon {
     engine: Engine,
     transport: Box<dyn HidTransport>,
     sessions: Vec<DeviceSession>,
+    profiles_cache: Vec<(String, String)>,
+    packet_log: VecDeque<PacketLogEntry>,
     tray: Option<Tray>,
     watcher: Option<Watcher>,
     hotplug: Option<HotplugWatcher>,
+    ui_child: Option<Child>,
     events_tx: Sender<DaemonEvent>,
     events_rx: Receiver<DaemonEvent>,
     state: DaemonState,
@@ -66,9 +80,12 @@ impl Daemon {
             engine,
             transport,
             sessions: Vec::new(),
+            profiles_cache: Vec::new(),
+            packet_log: VecDeque::with_capacity(MAX_PACKET_LOG),
             tray: None,
             watcher: None,
             hotplug: None,
+            ui_child: None,
             events_tx,
             events_rx,
             state: DaemonState {
@@ -100,7 +117,9 @@ impl Daemon {
                 None
             }
         };
+        self.refresh_profiles_cache();
         self.scan_devices();
+        self.drain_packet_logs();
         self.start_hotplug();
         self.restart_watcher();
         self.refresh_state();
@@ -149,6 +168,15 @@ impl Daemon {
         match Watcher::spawn() {
             Ok(watcher) => self.watcher = Some(watcher),
             Err(error) => log::warn!("auto-profile watcher unavailable: {error}"),
+        }
+    }
+
+    fn refresh_profiles_cache(&mut self) {
+        if let Ok(profiles) = self.store.list() {
+            self.profiles_cache = profiles
+                .into_iter()
+                .map(|profile| (profile.id, profile.name))
+                .collect();
         }
     }
 
@@ -219,8 +247,20 @@ impl Daemon {
                 log::debug!("device poll failed: {error}");
             }
         }
+        self.drain_packet_logs();
         self.flush_pending_flash();
         self.refresh_state();
+    }
+
+    fn drain_packet_logs(&mut self) {
+        for session in &mut self.sessions {
+            for entry in session.take_packets() {
+                if self.packet_log.len() >= MAX_PACKET_LOG {
+                    self.packet_log.pop_front();
+                }
+                self.packet_log.push_back(entry);
+            }
+        }
     }
 
     fn flush_pending_flash(&mut self) {
@@ -243,12 +283,15 @@ impl Daemon {
                 Err(error) => log::warn!("flash save failed: {error}"),
             }
         }
+        self.drain_packet_logs();
     }
 
     fn handle(&mut self, event: DaemonEvent) {
         match event {
             DaemonEvent::Ipc(request, reply) => {
                 let response = self.handle_request(request);
+                self.drain_packet_logs();
+                self.refresh_state();
                 let _ = reply.send(response);
             }
         }
@@ -290,6 +333,9 @@ impl Daemon {
             TrayCommand::TogglePause => {
                 self.config.auto_profiles_paused = !self.config.auto_profiles_paused;
                 self.persist_config();
+                if let Some(decision) = self.engine.set_config(self.config.clone()) {
+                    self.apply_decision(decision);
+                }
                 self.restart_watcher();
             }
             TrayCommand::SwitchProfile(id) => {
@@ -302,10 +348,15 @@ impl Daemon {
                     let mut param = session.param.clone();
                     let index = usize::from(stage).min(param.dpi_levels.len() - 1);
                     let cpi = u16::try_from(param.dpi_levels[index]).unwrap_or(param.cpi_x);
-                    param.cpi_x = cpi;
-                    param.cpi_y = cpi;
-                    if let Err(error) = session.write_param(param) {
-                        log::warn!("DPI switch failed: {error}");
+                    if cpi > 0 {
+                        param.cpi_x = cpi;
+                        param.cpi_y = cpi;
+                        param.split_xy = false;
+                        if let Err(error) = session.write_param(param) {
+                            log::warn!("DPI switch failed: {error}");
+                        } else if self.engine.active_rule().is_none() {
+                            session.flash_deadline = Some(Instant::now() + FLASH_DEBOUNCE);
+                        }
                     }
                 }
             }
@@ -324,8 +375,18 @@ impl Daemon {
                 Err(error) => log::warn!("cannot load profile {id}: {error}"),
             }
         }
-        self.state.active_rule = decision.rule_id;
-        self.state.active_profile = decision.profile_ids.first().cloned();
+        self.state.active_rule = decision.rule_id.clone();
+        self.state.active_rule_name = decision.rule_id.as_ref().and_then(|rule_id| {
+            self.config
+                .rules
+                .iter()
+                .find(|rule| &rule.id == rule_id)
+                .map(|rule| rule.name.clone())
+        });
+        if decision.profile_ids.is_empty() {
+            self.state.active_profile = None;
+            self.state.active_profile_name = None;
+        }
     }
 
     fn apply_profile(&mut self, profile: &Profile) {
@@ -345,8 +406,19 @@ impl Daemon {
             {
                 log::warn!("cannot apply buttons: {error}");
             }
+            if let Some(lighting) = profile.lighting
+                && let Err(error) = session.write_lighting(lighting)
+            {
+                log::warn!("cannot apply lighting: {error}");
+            }
+            if let Some(sleep_time) = profile.sleep_time
+                && let Err(error) = session.write_sleep_time(sleep_time)
+            {
+                log::warn!("cannot apply sleep time: {error}");
+            }
         }
         self.state.active_profile = Some(profile.id.clone());
+        self.state.active_profile_name = Some(profile.name.clone());
     }
 
     fn handle_request(&mut self, request: Request) -> Response {
@@ -360,8 +432,15 @@ impl Daemon {
                 self.refresh_state();
                 Response::State(Box::new(self.state.clone()))
             }
+            Request::GetConfig => Response::Config(Box::new(self.config.clone())),
             Request::ListProfiles => match self.store.list() {
-                Ok(profiles) => Response::Profiles(profiles),
+                Ok(profiles) => {
+                    self.profiles_cache = profiles
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect();
+                    Response::Profiles(profiles)
+                }
                 Err(error) => Response::Error {
                     message: error.to_string(),
                 },
@@ -376,13 +455,19 @@ impl Daemon {
                 },
             },
             Request::SaveProfile { profile } => match self.store.save(&profile) {
-                Ok(()) => Response::Ok,
+                Ok(()) => {
+                    self.refresh_profiles_cache();
+                    Response::Ok
+                }
                 Err(error) => Response::Error {
                     message: error.to_string(),
                 },
             },
             Request::DeleteProfile { id } => match self.store.delete(&id) {
-                Ok(()) => Response::Ok,
+                Ok(()) => {
+                    self.refresh_profiles_cache();
+                    Response::Ok
+                }
                 Err(error) => Response::Error {
                     message: error.to_string(),
                 },
@@ -390,6 +475,9 @@ impl Daemon {
             Request::SetConfig { config } => {
                 self.config = *config;
                 self.persist_config();
+                if let Some(decision) = self.engine.set_config(self.config.clone()) {
+                    self.apply_decision(decision);
+                }
                 self.restart_watcher();
                 Response::Config(Box::new(self.config.clone()))
             }
@@ -401,6 +489,7 @@ impl Daemon {
                 let mut param = session.param.clone();
                 param.cpi_x = dpi_x;
                 param.cpi_y = dpi_y;
+                param.split_xy = dpi_x != dpi_y;
                 session.write_param(param)
             }),
             Request::SetPollingRate { device, rate } => self.with_session(&device, |session| {
@@ -408,6 +497,23 @@ impl Daemon {
                 param.polling_rate = rate;
                 session.write_param(param)
             }),
+            Request::SetMouseParam { device, param } => {
+                self.with_session(&device, |session| session.write_param(*param))
+            }
+            Request::SetSleepTime { device, seconds } => {
+                self.with_session(&device, |session| session.write_sleep_time(seconds))
+            }
+            Request::SetLighting { device, lighting } => {
+                self.with_session(&device, |session| session.write_lighting(lighting))
+            }
+            Request::SetButtons { device, buttons } => {
+                self.with_session(&device, |session| session.write_keys(buttons))
+            }
+            Request::GetDebugLog => Response::DebugLog(self.packet_log.iter().cloned().collect()),
+            Request::ClearDebugLog => {
+                self.packet_log.clear();
+                Response::Ok
+            }
             Request::SaveToOnboard { device } => {
                 self.with_session(&device, |session| session.save_to_flash())
             }
@@ -460,28 +566,58 @@ impl Daemon {
         self.state.paused = self.config.auto_profiles_paused;
         self.state.mock = self.args.mock;
         self.state.running = true;
-        if let Some(tray) = &self.tray {
-            let device = self
-                .sessions
-                .first()
-                .map(|session| session.model.name)
-                .unwrap_or("No device");
-            let battery = self
-                .sessions
-                .first()
-                .and_then(|session| session.battery_percent)
-                .map(|percent| format!("{percent}%"))
-                .unwrap_or_else(|| "—".to_owned());
-            let profile = self
-                .state
-                .active_profile
-                .clone()
-                .unwrap_or_else(|| "Default".to_owned());
-            tray.set_tooltip(&format!("{device} · {profile} · {battery}"));
+
+        if let Some(tray) = &mut self.tray {
+            let primary = self.sessions.first();
+            let dpi_stages = primary
+                .map(|session| {
+                    session
+                        .param
+                        .dpi_levels
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, val)| **val > 0)
+                        .map(|(idx, val)| (idx as u8, *val))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let active_dpi_stage = primary.and_then(|session| {
+                dpi_stages
+                    .iter()
+                    .find(|(_, val)| *val == u32::from(session.param.cpi_x))
+                    .map(|(idx, _)| *idx)
+            });
+            let tray_state = TrayState {
+                device_label: primary
+                    .map(|session| session.model.name.to_owned())
+                    .unwrap_or_else(|| "No device".to_owned()),
+                battery_percent: primary.and_then(|session| session.battery_percent),
+                charging: primary.is_some_and(|session| session.charging),
+                active_profile_id: self.state.active_profile.clone(),
+                active_profile_label: self
+                    .state
+                    .active_profile_name
+                    .clone()
+                    .unwrap_or_else(|| "Default".to_owned()),
+                profiles: self.profiles_cache.clone(),
+                dpi_stages,
+                active_dpi_stage,
+                paused: self.config.auto_profiles_paused,
+                connected: !self.sessions.is_empty(),
+            };
+            tray.update(&tray_state);
         }
     }
 
-    fn open_ui(&self) {
+    fn open_ui(&mut self) {
+        if focus_existing_window("OpenRawmHub") {
+            return;
+        }
+        if let Some(child) = &mut self.ui_child
+            && matches!(child.try_wait(), Ok(None))
+        {
+            return;
+        }
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
@@ -493,8 +629,9 @@ impl Daemon {
         if self.args.debug {
             command.arg("--debug");
         }
-        if let Err(error) = command.spawn() {
-            log::warn!("cannot start the UI: {error}");
+        match command.spawn() {
+            Ok(child) => self.ui_child = Some(child),
+            Err(error) => log::warn!("cannot start the UI: {error}"),
         }
     }
 }

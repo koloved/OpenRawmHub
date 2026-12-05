@@ -1,39 +1,59 @@
 //! OS integrations: paths, logging, single-instance locking, autostart, the
-//! system tray and the window/process watchers.
+//! system tray, app discovery, and the window/process watchers.
 //!
 //! Every platform-specific block is isolated behind `#[cfg(target_os = ...)]`
 //! so the rest of the workspace stays portable.
 
 #![deny(unsafe_code)]
 
+pub mod apps;
 pub mod autostart;
 pub mod error;
+pub mod icon;
 pub mod logging;
 pub mod paths;
 pub mod single_instance;
 pub mod tray;
 pub mod watcher;
 
+pub use apps::{DiscoveredApp, browse_executable, discover_installed_apps};
 pub use error::{Error, Result};
+pub use icon::app_icon_rgba;
 pub use paths::AppPaths;
 pub use single_instance::InstanceLock;
-pub use tray::{Tray, TrayCommand};
+pub use tray::{Tray, TrayCommand, TrayState};
 pub use watcher::{WatchEvent, Watcher};
 
 /// Dispatches any pending OS window messages.
 ///
 /// The daemon owns the tray icon, and the tray needs a message pump on the
-/// thread that created it. The daemon loop calls this on every tick instead of
+/// thread that created it. The daemon loop calls this regularly instead of
 /// blocking in `GetMessageW`, so the same thread can also service IPC and HID.
 pub fn pump_messages() {
     platform::pump_messages();
 }
 
+/// Returns `true` when the OS prefers a dark colour scheme.
+#[must_use]
+pub fn system_prefers_dark() -> bool {
+    platform::system_prefers_dark()
+}
+
+/// Brings an existing window with the given title to the foreground.
+#[must_use]
+pub fn focus_existing_window(title: &str) -> bool {
+    platform::focus_existing_window(title)
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod platform {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        DispatchMessageW, FindWindowW, MSG, PM_REMOVE, PeekMessageW, SW_RESTORE,
+        SetForegroundWindow, ShowWindow, TranslateMessage,
     };
 
     pub(super) fn pump_messages() {
@@ -41,10 +61,66 @@ mod platform {
         // the OS calls below.
         unsafe {
             let mut message: MSG = std::mem::zeroed();
-            while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+            while PeekMessageW(&raw mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                TranslateMessage(&raw const message);
+                DispatchMessageW(&raw const message);
             }
+        }
+    }
+
+    pub(super) fn system_prefers_dark() -> bool {
+        let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: registry handle is closed before returning.
+        unsafe {
+            let mut key = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &raw mut key,
+            ) != 0
+            {
+                return true;
+            }
+            let mut kind = 0u32;
+            let mut data = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                key,
+                value.as_ptr(),
+                std::ptr::null_mut(),
+                &raw mut kind,
+                (&raw mut data).cast(),
+                &raw mut size,
+            );
+            RegCloseKey(key);
+            if rc == 0 && kind == REG_DWORD {
+                data == 0
+            } else {
+                true
+            }
+        }
+    }
+
+    pub(super) fn focus_existing_window(title: &str) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated.
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            true
         }
     }
 }
@@ -52,4 +128,15 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     pub(super) fn pump_messages() {}
+
+    pub(super) fn system_prefers_dark() -> bool {
+        if let Ok(theme) = std::env::var("GTK_THEME") {
+            return theme.to_ascii_lowercase().contains("dark");
+        }
+        true
+    }
+
+    pub(super) fn focus_existing_window(_title: &str) -> bool {
+        false
+    }
 }

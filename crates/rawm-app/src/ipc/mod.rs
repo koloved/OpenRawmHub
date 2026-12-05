@@ -5,7 +5,9 @@ pub mod transport;
 
 use rawm_platform::AppPaths;
 
-pub use protocol::{DaemonState, DeviceSnapshot, Request, Response};
+pub use protocol::{
+    DaemonState, DeviceSnapshot, PacketDirection, PacketLogEntry, Request, Response,
+};
 pub use transport::{Server, Stream};
 
 /// Returns the platform IPC endpoint.

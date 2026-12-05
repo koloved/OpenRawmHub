@@ -1,12 +1,14 @@
 //! System tray integration.
 //!
 //! The tray is created on the daemon's main thread, which also owns the OS
-//! message loop. Menu clicks are delivered through the global `muda` channel
-//! and polled by the daemon loop.
+//! message loop. On Windows it uses `Shell_NotifyIconW` and `TrackPopupMenuEx`
+//! directly (matching `titan-control`) so icon masks, DPI scaling, left-click
+//! activation, Explorer restarts (`TaskbarCreated`), and dynamic submenus work
+//! reliably. On Linux it uses `ksni` (StatusNotifierItem).
 
 use crate::error::Result;
 
-/// A command produced by the tray menu.
+/// A command produced by the tray menu or icon click.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     /// Open or focus the settings window.
@@ -17,13 +19,60 @@ pub enum TrayCommand {
     TogglePause,
     /// Switch to a named profile.
     SwitchProfile(String),
-    /// Switch to a DPI stage.
+    /// Switch to a DPI stage (0-based index).
     SwitchDpi(u8),
+}
+
+/// Snapshot rendered into the tray tooltip and context menu.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrayState {
+    /// Human-readable device label, or `"No device"`.
+    pub device_label: String,
+    /// Battery percentage when known.
+    pub battery_percent: Option<u8>,
+    /// Whether the device reports charging.
+    pub charging: bool,
+    /// Active profile identifier, if any.
+    pub active_profile_id: Option<String>,
+    /// Display name of the active profile.
+    pub active_profile_label: String,
+    /// Available profiles as `(id, display_name)`.
+    pub profiles: Vec<(String, String)>,
+    /// Active DPI stages as `(stage_index, dpi_value)`.
+    pub dpi_stages: Vec<(u8, u32)>,
+    /// Currently active DPI stage index, if any.
+    pub active_dpi_stage: Option<u8>,
+    /// Whether auto-profiles are paused.
+    pub paused: bool,
+    /// Whether at least one device is connected.
+    pub connected: bool,
+}
+
+impl TrayState {
+    /// Formats the hover tooltip string.
+    #[must_use]
+    pub fn tooltip(&self) -> String {
+        let battery = self
+            .battery_percent
+            .map(|p| {
+                if self.charging {
+                    format!("{p}%+")
+                } else {
+                    format!("{p}%")
+                }
+            })
+            .unwrap_or_else(|| "—".to_owned());
+        format!(
+            "{} · {} · {}",
+            self.device_label, self.active_profile_label, battery
+        )
+    }
 }
 
 /// The tray icon and its menu.
 pub struct Tray {
     inner: platform::Inner,
+    last_state: Option<TrayState>,
 }
 
 impl Tray {
@@ -36,12 +85,17 @@ impl Tray {
     pub fn new() -> Result<Self> {
         Ok(Self {
             inner: platform::Inner::new()?,
+            last_state: None,
         })
     }
 
-    /// Updates the tooltip shown on hover.
-    pub fn set_tooltip(&self, text: &str) {
-        self.inner.set_tooltip(text);
+    /// Updates the tray tooltip, icon indicator, and menu state when changed.
+    pub fn update(&mut self, state: &TrayState) {
+        if self.last_state.as_ref() == Some(state) {
+            return;
+        }
+        self.last_state = Some(state.clone());
+        self.inner.update(state);
     }
 
     /// Returns the next menu command, if any.
@@ -51,15 +105,737 @@ impl Tray {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod platform {
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::mem;
+    use std::ptr;
+    use std::sync::{Arc, Mutex};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+        NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use super::{TrayCommand, TrayState};
+    use crate::error::{Error, Result};
+
+    const WM_TRAY: u32 = WM_USER + 42;
+    const NIN_SELECT: u32 = WM_USER;
+    const NIN_KEYSELECT: u32 = WM_USER + 1;
+    const ICON_ID: u32 = 1;
+
+    const CMD_OPEN: u32 = 1001;
+    const CMD_PAUSE: u32 = 1002;
+    const CMD_EXIT: u32 = 1003;
+    const CMD_PROFILE_BASE: u32 = 2000;
+    const CMD_DPI_BASE: u32 = 3000;
+
+    struct Shared {
+        state: TrayState,
+        commands: VecDeque<TrayCommand>,
+        taskbar_msg: u32,
+        hicon: HICON,
+        added: bool,
+    }
+
+    // SAFETY: `hicon` is only accessed on the daemon main thread inside `Inner`
+    // and `tray_proc` (which runs on the same thread via `PeekMessageW`/`DispatchMessageW`).
+    unsafe impl Send for Shared {}
+
+    pub(super) struct Inner {
+        hwnd: HWND,
+        shared: Arc<Mutex<Shared>>,
+        raw_ctx: *mut Mutex<Shared>,
+    }
+
+    impl Inner {
+        pub(super) fn new() -> Result<Self> {
+            let class_name = wide("OpenRawmHubTrayClass");
+            let instance = unsafe { GetModuleHandleW(ptr::null()) };
+            let taskbar_msg = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+
+            let wnd_class = WNDCLASSEXW {
+                cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(tray_proc),
+                hInstance: instance,
+                lpszClassName: class_name.as_ptr(),
+                ..unsafe { mem::zeroed() }
+            };
+            unsafe {
+                RegisterClassExW(&raw const wnd_class);
+            }
+
+            let hicon = build_icon(None);
+            let shared = Arc::new(Mutex::new(Shared {
+                state: TrayState {
+                    device_label: "OpenRawmHub".to_owned(),
+                    active_profile_label: "Default".to_owned(),
+                    ..TrayState::default()
+                },
+                commands: VecDeque::new(),
+                taskbar_msg,
+                hicon,
+                added: false,
+            }));
+            let raw_ctx = Arc::into_raw(Arc::clone(&shared)).cast_mut();
+
+            // A message-only window does NOT receive broadcast `TaskbarCreated`
+            // messages; a top-level zero-size window with `WS_EX_TOOLWINDOW` does.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    class_name.as_ptr(),
+                    wide("OpenRawmHubTray").as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    instance,
+                    raw_ctx.cast(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: `raw_ctx` was created with `Arc::into_raw` above.
+                unsafe {
+                    drop(Arc::from_raw(raw_ctx));
+                }
+                if !hicon.is_null() {
+                    unsafe {
+                        DestroyIcon(hicon);
+                    }
+                }
+                return Err(Error::Tray(format!(
+                    "CreateWindowExW failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            let added = add_tray_icon(hwnd, hicon, "OpenRawmHub");
+            if added {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.added = true;
+                }
+            } else {
+                log::warn!(
+                    "Shell_NotifyIconW(NIM_ADD) failed ({}); will retry on TaskbarCreated/update",
+                    std::io::Error::last_os_error()
+                );
+            }
+
+            Ok(Self {
+                hwnd,
+                shared,
+                raw_ctx,
+            })
+        }
+
+        pub(super) fn update(&self, state: &TrayState) {
+            let tooltip = state.tooltip();
+            let mut old_icon: HICON = ptr::null_mut();
+            let new_icon = build_icon(state.battery_percent);
+            let mut was_added = false;
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.state = state.clone();
+                was_added = guard.added;
+                if !new_icon.is_null() {
+                    old_icon = guard.hicon;
+                    guard.hicon = new_icon;
+                }
+            }
+            let ok = if was_added {
+                modify_tray_icon(self.hwnd, new_icon, &tooltip)
+            } else {
+                add_tray_icon(self.hwnd, new_icon, &tooltip)
+            };
+            if ok && let Ok(mut guard) = self.shared.lock() {
+                guard.added = true;
+            }
+            if !old_icon.is_null() {
+                unsafe {
+                    DestroyIcon(old_icon);
+                }
+            }
+        }
+
+        pub(super) fn poll(&self) -> Option<TrayCommand> {
+            self.shared
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.commands.pop_front())
+        }
+    }
+
+    impl Drop for Inner {
+        fn drop(&mut self) {
+            unsafe {
+                let mut nid: NOTIFYICONDATAW = mem::zeroed();
+                nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = self.hwnd;
+                nid.uID = ICON_ID;
+                Shell_NotifyIconW(NIM_DELETE, &raw const nid);
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+                if let Ok(mut guard) = self.shared.lock()
+                    && !guard.hicon.is_null()
+                {
+                    DestroyIcon(guard.hicon);
+                    guard.hicon = ptr::null_mut();
+                }
+                drop(Arc::from_raw(self.raw_ctx));
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn copy_tip(dest: &mut [u16; 128], tip: &str) {
+        let encoded = wide(tip);
+        let len = (encoded.len().saturating_sub(1)).min(dest.len() - 1);
+        dest[..len].copy_from_slice(&encoded[..len]);
+        dest[len] = 0;
+    }
+
+    fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = mem::zeroed();
+            nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = ICON_ID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY;
+            nid.hIcon = hicon;
+            copy_tip(&mut nid.szTip, tooltip);
+            if Shell_NotifyIconW(NIM_ADD, &raw const nid) == 0 {
+                return false;
+            }
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &raw const nid);
+            true
+        }
+    }
+
+    fn modify_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = mem::zeroed();
+            nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = ICON_ID;
+            nid.uFlags = NIF_TIP | if hicon.is_null() { 0 } else { NIF_ICON };
+            nid.hIcon = hicon;
+            copy_tip(&mut nid.szTip, tooltip);
+            if Shell_NotifyIconW(NIM_MODIFY, &raw const nid) == 0 {
+                // Re-add in case Explorer restarted or startup raced the shell.
+                return add_tray_icon(hwnd, hicon, tooltip);
+            }
+            true
+        }
+    }
+
+    /// Builds a DPI-aware 32-bpp ARGB tray icon from the embedded application
+    /// icon (plus an optional bottom battery indicator), with a valid 1-bpp AND mask.
+    fn build_icon(battery: Option<u8>) -> HICON {
+        unsafe {
+            let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
+            let mut bmi: BITMAPINFO = mem::zeroed();
+            bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = size;
+            bmi.bmiHeader.biHeight = -size; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let hdc = CreateCompatibleDC(ptr::null_mut());
+            let mut bits: *mut c_void = ptr::null_mut();
+            let color_bmp: HBITMAP = CreateDIBSection(
+                hdc,
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                ptr::null_mut(),
+                0,
+            );
+            if color_bmp.is_null() || bits.is_null() {
+                if !hdc.is_null() {
+                    DeleteDC(hdc);
+                }
+                return ptr::null_mut();
+            }
+
+            let pixel_count = (size * size) as usize;
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count);
+            if let Some((src, sw, sh)) = crate::icon::app_icon_rgba() {
+                let scaled = crate::icon::resize_rgba(&src, sw, sh, size as u32, size as u32);
+                for (dst, px) in pixels.iter_mut().zip(scaled.as_chunks::<4>().0.iter()) {
+                    *dst = (u32::from(px[3]) << 24)
+                        | (u32::from(px[0]) << 16)
+                        | (u32::from(px[1]) << 8)
+                        | u32::from(px[2]);
+                }
+            } else {
+                pixels.fill(0x00_00_00_00);
+            }
+
+            // Optional minimal battery bar along the bottom two pixel rows.
+            if let Some(pct) = battery {
+                let bar_y0 = (size - 3).max(0);
+                let bar_x0 = 2;
+                let bar_w = (size - 4).max(1);
+                let fill_w = ((bar_w as u32 * u32::from(pct.min(100))) + 50) / 100;
+                let bar_color = if pct <= 20 {
+                    0xFF_EE_44_44
+                } else {
+                    0xFF_34_D3_99
+                };
+                for y in bar_y0..size - 1 {
+                    for x in bar_x0..(bar_x0 + bar_w) {
+                        let idx = (y * size + x) as usize;
+                        pixels[idx] = if (x - bar_x0) < fill_w as i32 {
+                            bar_color
+                        } else {
+                            0xFF_20_24_2E
+                        };
+                    }
+                }
+            }
+
+            // 1-bpp AND mask, word-aligned rows (2-byte aligned).
+            let stride = ((size + 15) / 16) * 2;
+            let mut and_mask = vec![0u8; (stride * size) as usize];
+            for y in 0..size {
+                for x in 0..size {
+                    let alpha = (pixels[(y * size + x) as usize] >> 24) & 0xFF;
+                    if alpha == 0 {
+                        let byte_idx = (y * stride + (x / 8)) as usize;
+                        and_mask[byte_idx] |= 0x80 >> (x % 8);
+                    }
+                }
+            }
+
+            let mask_bmp: HBITMAP = CreateBitmap(size, size, 1, 1, and_mask.as_ptr().cast());
+            let mut info: ICONINFO = mem::zeroed();
+            info.fIcon = 1;
+            info.hbmMask = mask_bmp;
+            info.hbmColor = color_bmp;
+            let hicon = CreateIconIndirect(&raw const info);
+
+            if !mask_bmp.is_null() {
+                DeleteObject(mask_bmp);
+            }
+            DeleteObject(color_bmp);
+            if !hdc.is_null() {
+                DeleteDC(hdc);
+            }
+            hicon
+        }
+    }
+
+    unsafe extern "system" fn tray_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Mutex<Shared>;
+        if msg == WM_NCCREATE {
+            let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let shared = unsafe { &*ptr };
+
+        let taskbar_msg = shared.lock().map(|g| g.taskbar_msg).unwrap_or(0);
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            if let Ok(g) = shared.lock() {
+                add_tray_icon(hwnd, g.hicon, &g.state.tooltip());
+            }
+            return 0;
+        }
+
+        if msg == WM_TRAY {
+            let event = (lparam as usize & 0xFFFF) as u32;
+            match event {
+                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.commands.push_back(TrayCommand::Open);
+                    }
+                    return 0;
+                }
+                WM_CONTEXTMENU | WM_RBUTTONUP => {
+                    show_context_menu(hwnd, shared);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn show_context_menu(hwnd: HWND, shared: &Mutex<Shared>) {
+        let state = match shared.lock() {
+            Ok(g) => g.state.clone(),
+            Err(_) => return,
+        };
+
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+
+            let battery = state
+                .battery_percent
+                .map(|p| format!(" · {p}%"))
+                .unwrap_or_default();
+            let header = format!("{}{}", state.device_label, battery);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&header).as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+            // Profiles submenu
+            let profiles_menu = CreatePopupMenu();
+            if !profiles_menu.is_null() {
+                if state.profiles.is_empty() {
+                    AppendMenuW(
+                        profiles_menu,
+                        MF_STRING | MF_GRAYED,
+                        0,
+                        wide("(None)").as_ptr(),
+                    );
+                } else {
+                    for (idx, (id, name)) in state.profiles.iter().enumerate() {
+                        let checked = state.active_profile_id.as_deref() == Some(id.as_str());
+                        let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
+                        AppendMenuW(
+                            profiles_menu,
+                            flags,
+                            (CMD_PROFILE_BASE as usize) + idx,
+                            wide(name).as_ptr(),
+                        );
+                    }
+                }
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    profiles_menu as usize,
+                    wide("Profiles").as_ptr(),
+                );
+            }
+
+            // DPI stage submenu
+            if !state.dpi_stages.is_empty() {
+                let dpi_menu = CreatePopupMenu();
+                if !dpi_menu.is_null() {
+                    for (idx, (stage, dpi)) in state.dpi_stages.iter().enumerate() {
+                        let checked = state.active_dpi_stage == Some(*stage);
+                        let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
+                        let label = format!("Stage {} · {} DPI", stage + 1, dpi);
+                        AppendMenuW(
+                            dpi_menu,
+                            flags,
+                            (CMD_DPI_BASE as usize) + idx,
+                            wide(&label).as_ptr(),
+                        );
+                    }
+                    AppendMenuW(menu, MF_POPUP, dpi_menu as usize, wide("DPI").as_ptr());
+                }
+            }
+
+            let pause_flags = MF_STRING | if state.paused { MF_CHECKED } else { 0 };
+            AppendMenuW(
+                menu,
+                pause_flags,
+                CMD_PAUSE as usize,
+                wide("Pause auto-profiles").as_ptr(),
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, wide("Open").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, wide("Exit").as_ptr());
+            SetMenuDefaultItem(menu, CMD_OPEN, 0);
+
+            let mut pt: POINT = mem::zeroed();
+            GetCursorPos(&raw mut pt);
+            SetForegroundWindow(hwnd);
+            let chosen = TrackPopupMenuEx(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                pt.x,
+                pt.y,
+                hwnd,
+                ptr::null(),
+            ) as u32;
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+
+            if chosen != 0
+                && let Ok(mut g) = shared.lock()
+            {
+                match chosen {
+                    CMD_OPEN => g.commands.push_back(TrayCommand::Open),
+                    CMD_PAUSE => g.commands.push_back(TrayCommand::TogglePause),
+                    CMD_EXIT => g.commands.push_back(TrayCommand::Exit),
+                    c if c >= CMD_DPI_BASE => {
+                        let idx = (c - CMD_DPI_BASE) as usize;
+                        if let Some((stage, _)) = state.dpi_stages.get(idx) {
+                            g.commands.push_back(TrayCommand::SwitchDpi(*stage));
+                        }
+                    }
+                    c if c >= CMD_PROFILE_BASE => {
+                        let idx = (c - CMD_PROFILE_BASE) as usize;
+                        if let Some((id, _)) = state.profiles.get(idx) {
+                            g.commands.push_back(TrayCommand::SwitchProfile(id.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use ksni::blocking::TrayMethods;
+    use ksni::{Icon, MenuItem, menu::CheckmarkItem, menu::StandardItem, menu::SubMenu};
+
+    use super::{TrayCommand, TrayState};
+    use crate::error::{Error, Result};
+
+    struct LinuxTray {
+        state: Arc<Mutex<TrayState>>,
+        commands: Arc<Mutex<VecDeque<TrayCommand>>>,
+    }
+
+    impl ksni::Tray for LinuxTray {
+        fn id(&self) -> String {
+            "openrawmhub".to_owned()
+        }
+
+        fn title(&self) -> String {
+            "OpenRawmHub".to_owned()
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            if let Some((rgba, w, h)) = crate::icon::app_icon_rgba() {
+                let mut data = Vec::with_capacity(rgba.len());
+                for px in rgba.as_chunks::<4>().0 {
+                    data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+                }
+                return vec![Icon {
+                    width: w as i32,
+                    height: h as i32,
+                    data,
+                }];
+            }
+            Vec::new()
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            let title = self
+                .state
+                .lock()
+                .map(|g| g.tooltip())
+                .unwrap_or_else(|_| "OpenRawmHub".to_owned());
+            ksni::ToolTip {
+                title,
+                ..Default::default()
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            if let Ok(mut q) = self.commands.lock() {
+                q.push_back(TrayCommand::Open);
+            }
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            let st = self.state.lock().map(|g| g.clone()).unwrap_or_default();
+            let battery = st
+                .battery_percent
+                .map(|p| format!(" · {p}%"))
+                .unwrap_or_default();
+            let mut items: Vec<MenuItem<Self>> = vec![
+                StandardItem {
+                    label: format!("{}{}", st.device_label, battery),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+            ];
+
+            if !st.profiles.is_empty() {
+                let profile_items = st
+                    .profiles
+                    .iter()
+                    .map(|(id, name)| {
+                        let id_clone = id.clone();
+                        let active = st.active_profile_id.as_deref() == Some(id.as_str());
+                        CheckmarkItem {
+                            label: name.clone(),
+                            checked: active,
+                            activate: Box::new(move |tray: &mut Self| {
+                                if let Ok(mut q) = tray.commands.lock() {
+                                    q.push_back(TrayCommand::SwitchProfile(id_clone.clone()));
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .collect();
+                items.push(
+                    SubMenu {
+                        label: "Profiles".to_owned(),
+                        submenu: profile_items,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            if !st.dpi_stages.is_empty() {
+                let dpi_items = st
+                    .dpi_stages
+                    .iter()
+                    .map(|(stage, dpi)| {
+                        let stage_val = *stage;
+                        CheckmarkItem {
+                            label: format!("Stage {} · {} DPI", stage + 1, dpi),
+                            checked: st.active_dpi_stage == Some(stage_val),
+                            activate: Box::new(move |tray: &mut Self| {
+                                if let Ok(mut q) = tray.commands.lock() {
+                                    q.push_back(TrayCommand::SwitchDpi(stage_val));
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .collect();
+                items.push(
+                    SubMenu {
+                        label: "DPI".to_owned(),
+                        submenu: dpi_items,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            items.push(
+                CheckmarkItem {
+                    label: "Pause auto-profiles".to_owned(),
+                    checked: st.paused,
+                    activate: Box::new(|tray: &mut Self| {
+                        if let Ok(mut q) = tray.commands.lock() {
+                            q.push_back(TrayCommand::TogglePause);
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: "Open".to_owned(),
+                    activate: Box::new(|tray: &mut Self| {
+                        if let Ok(mut q) = tray.commands.lock() {
+                            q.push_back(TrayCommand::Open);
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "Exit".to_owned(),
+                    activate: Box::new(|tray: &mut Self| {
+                        if let Ok(mut q) = tray.commands.lock() {
+                            q.push_back(TrayCommand::Exit);
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items
+        }
+    }
+
+    pub(super) struct Inner {
+        handle: ksni::blocking::Handle<LinuxTray>,
+        state: Arc<Mutex<TrayState>>,
+        commands: Arc<Mutex<VecDeque<TrayCommand>>>,
+    }
+
+    impl Inner {
+        pub(super) fn new() -> Result<Self> {
+            let state = Arc::new(Mutex::new(TrayState {
+                device_label: "OpenRawmHub".to_owned(),
+                active_profile_label: "Default".to_owned(),
+                ..TrayState::default()
+            }));
+            let commands = Arc::new(Mutex::new(VecDeque::new()));
+            let tray = LinuxTray {
+                state: Arc::clone(&state),
+                commands: Arc::clone(&commands),
+            };
+            let handle = tray
+                .spawn()
+                .map_err(|error| Error::Tray(error.to_string()))?;
+            Ok(Self {
+                handle,
+                state,
+                commands,
+            })
+        }
+
+        pub(super) fn update(&self, state: &TrayState) {
+            if let Ok(mut g) = self.state.lock() {
+                *g = state.clone();
+            }
+            self.handle.update(|_| {});
+        }
+
+        pub(super) fn poll(&self) -> Option<TrayCommand> {
+            self.commands.lock().ok().and_then(|mut q| q.pop_front())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod platform {
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-    use super::TrayCommand;
+    use super::{TrayCommand, TrayState};
     use crate::error::{Error, Result};
 
-    /// Side length of the generated tray icon.
     const ICON_SIZE: u32 = 16;
 
     pub(super) struct Inner {
@@ -100,8 +876,8 @@ mod platform {
             })
         }
 
-        pub(super) fn set_tooltip(&self, text: &str) {
-            let _ = self.tray.set_tooltip(Some(text));
+        pub(super) fn update(&self, state: &TrayState) {
+            let _ = self.tray.set_tooltip(Some(state.tooltip()));
         }
 
         pub(super) fn poll(&self) -> Option<TrayCommand> {
@@ -119,6 +895,9 @@ mod platform {
     }
 
     fn build_icon() -> Result<Icon> {
+        if let Some((rgba, w, h)) = crate::icon::app_icon_rgba() {
+            return Icon::from_rgba(rgba, w, h).map_err(|error| Error::Tray(error.to_string()));
+        }
         let mut rgba = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
         for y in 0..ICON_SIZE {
             for x in 0..ICON_SIZE {
@@ -133,26 +912,5 @@ mod platform {
             }
         }
         Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).map_err(|error| Error::Tray(error.to_string()))
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-mod platform {
-    use super::TrayCommand;
-    use crate::error::Result;
-
-    pub(super) struct Inner;
-
-    impl Inner {
-        pub(super) fn new() -> Result<Self> {
-            log::warn!("system tray is not implemented on this platform in v1");
-            Ok(Self)
-        }
-
-        pub(super) fn set_tooltip(&self, _text: &str) {}
-
-        pub(super) fn poll(&self) -> Option<TrayCommand> {
-            None
-        }
     }
 }

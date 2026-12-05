@@ -1,55 +1,67 @@
-//! The `iced` settings window.
+//! The `iced` settings window (`tiny-skia` software renderer, `~820×560`).
 //!
-//! The window is deliberately compact (`760×560`), uses system fonts only and
-//! renders through `tiny-skia`; no `wgpu` is linked. Closing the window ends the
-//! process, returning all GUI memory to the OS while the daemon keeps running.
+//! Closing the window ends the `--ui` process completely, returning 100% of
+//! GUI memory to the OS while the `--daemon` process remains in the tray.
+
+mod style;
 
 use std::fmt;
+use std::time::{Duration, Instant};
 
-use iced::widget::{
-    button, column, container, pick_list, row, scrollable, slider, text, text_input,
-};
+use iced::futures::SinkExt;
+use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Padding, Task, Theme, border, theme,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task,
+    Theme, border, clipboard, stream, theme,
+};
+use rawm_platform::{
+    DiscoveredApp, browse_executable, discover_installed_apps, system_prefers_dark,
 };
 use rawm_profiles::{
-    AppConfig, Language, Profile, Rule, RuleProfile, Theme as ThemeChoice, TriggerMode,
+    AppConfig, Language, Lighting, Profile, Rule, RuleProfile, Theme as ThemeChoice, TriggerMode,
 };
 use rawm_protocol::buttons::{Action, MouseButton, MouseKeyMap};
-use rawm_protocol::capability::Lod;
+use rawm_protocol::capability::{DeviceCapability, Lod, PowerMode, SA_MH01};
+use rawm_protocol::color::Rgb;
+use rawm_protocol::device::{Transport, find_model_by_id};
+use rawm_protocol::mouse::MouseParam;
 
 use crate::i18n::{Lang, translate};
-use crate::ipc::{DaemonState, Request, Response, call};
+use crate::ipc::{
+    DaemonState, DeviceSnapshot, PacketDirection, PacketLogEntry, Request, Response, call,
+};
+use style::{
+    ACCENT_PRESETS, Tokens, accent_button, card, compact_card, divider, hspace, neutral_button,
+    pill_badge, pill_toggle, segmented_button, sidebar_nav_button, stage_color, themed_slider,
+    toggle_row, vspace, with_tooltip,
+};
 
-fn hspace<'a>() -> Element<'a, Message> {
-    iced::widget::Space::new().width(Length::Fill).into()
-}
+/// Delay before slider / DPI edits flush to the daemon over IPC.
+const UI_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// The visible tab.
+/// Active navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    /// DPI, polling rate and sensor toggles.
+    /// Performance dashboard (DPI, polling, LOD, power, sensor, timings).
     Performance,
-    /// Button remapping.
+    /// Button assignments.
     Buttons,
-    /// Lighting.
+    /// Lighting mode & brightness.
     Lighting,
-    /// Profile management.
+    /// Software profiles & Titan-Control-style monitored applications.
     Profiles,
-    /// Application settings.
+    /// Application preferences.
     Settings,
-    /// Packet log.
+    /// Live HID TX/RX packet log.
     Debug,
 }
 
 impl Tab {
-    const ALL: [Self; 6] = [
+    const PRIMARY: [Self; 4] = [
         Self::Performance,
         Self::Buttons,
         Self::Lighting,
         Self::Profiles,
-        Self::Settings,
-        Self::Debug,
     ];
 
     fn key(self) -> &'static str {
@@ -64,58 +76,40 @@ impl Tab {
     }
 }
 
-/// A theme choice that can be rendered by `pick_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeOption(pub ThemeChoice);
 
 impl fmt::Display for ThemeOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.0 {
+        let label = match self.0 {
             ThemeChoice::System => "System",
             ThemeChoice::Light => "Light",
             ThemeChoice::Dark => "Dark",
         };
-        formatter.write_str(text)
+        formatter.write_str(label)
     }
 }
 
-/// A language choice that can be rendered by `pick_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LangOption(pub Language);
 
 impl fmt::Display for LangOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.0 {
+        let label = match self.0 {
             Language::System => "System",
             Language::En => "English",
             Language::Ru => "Русский",
         };
-        formatter.write_str(text)
+        formatter.write_str(label)
     }
 }
 
-/// A lift-off distance choice that can be rendered by `pick_list`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LodOption(pub Lod);
-
-impl fmt::Display for LodOption {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.0 {
-            Lod::Low => "Low",
-            Lod::Medium => "Medium",
-            Lod::High => "High",
-        };
-        formatter.write_str(text)
-    }
-}
-
-/// A button action choice that can be rendered by `pick_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionOption(pub Action);
 
 impl fmt::Display for ActionOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.0 {
+        let label = match self.0 {
             Action::Disabled => "Disabled",
             Action::Mouse(MouseButton::Left) => "Left click",
             Action::Mouse(MouseButton::Right) => "Right click",
@@ -132,11 +126,10 @@ impl fmt::Display for ActionOption {
             Action::Media(_) => "Media",
             Action::Key(_) => "Key combination",
         };
-        formatter.write_str(text)
+        formatter.write_str(label)
     }
 }
 
-/// A connected device, rendered by the device picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceOption {
     index: usize,
@@ -149,21 +142,19 @@ impl fmt::Display for DeviceOption {
     }
 }
 
-/// A trigger mode choice that can be rendered by `pick_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerOption(pub TriggerMode);
 
 impl fmt::Display for TriggerOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self.0 {
+        let label = match self.0 {
             TriggerMode::WhileProcessRunning => "While running",
             TriggerMode::FocusBased => "On focus",
         };
-        formatter.write_str(text)
+        formatter.write_str(label)
     }
 }
 
-/// A profile choice that can be rendered by `pick_list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileOption {
     id: Option<String>,
@@ -179,91 +170,80 @@ impl fmt::Display for ProfileOption {
 /// UI messages.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// A tab was selected.
     Tab(Tab),
-    /// A device was selected.
     Device(usize),
-    /// Reload the daemon state.
     Refresh,
-    /// The X DPI slider moved.
+    Tick,
+    PollDebug,
+    // DPI & Performance
+    SelectDpiStage(usize),
+    CycleStageColor(usize),
     DpiX(u16),
-    /// The Y DPI slider moved.
     DpiY(u16),
-    /// The DPI change was committed.
-    DpiCommit,
-    /// The polling rate was selected.
+    DpiXInput(String),
+    DpiYInput(String),
+    StepDpiX(i32),
+    StepDpiY(i32),
+    ToggleLinkXy(bool),
     Polling(u16),
-    /// The lift-off distance was selected.
-    Lod(LodOption),
-    /// Motion Sync was toggled.
+    Lod(Lod),
+    PowerMode(PowerMode),
     MotionSync(bool),
-    /// Ripple Control was toggled.
     Ripple(bool),
-    /// Angle Snapping was toggled.
     AngleSnap(bool),
-    /// Glass Mode was toggled.
     Glass(bool),
-    /// The angle tuning slider moved.
     AngleTuning(u8),
-    /// The sleep timer slider moved.
-    SleepTime(u16),
-    /// The key delay slider moved.
+    SleepMinutes(u8),
     KeyDelay(u8),
-    /// The brightness slider moved.
+    // Lighting
     Brightness(u8),
-    /// The lighting mode was selected.
-    LightMode(u8),
-    /// The colour text field changed.
+    LightPreset(u8),
+    LightColorBits(u8),
+    LightAutoOff(bool),
     ColorHex(String),
-    /// The new profile name changed.
+    // Profiles & Monitored Applications
     ProfileName(String),
-    /// A profile was applied.
     ApplyProfile(String),
-    /// A profile was deleted.
+    UpdateProfile(String),
     DeleteProfile(String),
-    /// The current state was saved as a profile.
     SaveProfile,
-    /// The configuration was written to onboard flash.
     SaveOnboard,
-    /// The device was factory-restored.
     Restore,
-    /// The device was rebooted.
     Reboot,
-    /// The theme was changed.
-    Theme(ThemeOption),
-    /// The language was changed.
-    Language(LangOption),
-    /// Launch-at-startup was toggled.
-    Autostart(bool),
-    /// Start-minimized was toggled.
-    StartMinimized(bool),
-    /// Notifications were toggled.
-    Notifications(bool),
-    /// Auto-profiles were paused or resumed.
-    Pause(bool),
-    /// The auto-profile master switch was toggled.
-    AutoProfiles(bool),
-    /// The default profile was selected.
     DefaultProfile(ProfileOption),
-    /// The new rule name changed.
+    AutoProfiles(bool),
+    LocateAppsBrowse,
+    LocateAppsClose,
+    AppSearch(String),
+    PickDiscoveredApp(DiscoveredApp),
+    BrowseExeFile,
     RuleName(String),
-    /// The new rule application changed.
     RuleExe(String),
-    /// The new rule trigger changed.
     RuleTrigger(TriggerOption),
-    /// The new rule profile changed.
-    RuleProfile(ProfileOption),
-    /// A rule was added.
-    AddRule,
-    /// A rule was deleted.
-    DeleteRule(String),
-    /// A rule was enabled or disabled.
+    AddManualRule,
+    SetRuleProfile(String, ProfileOption),
+    SetRuleTrigger(String, TriggerOption),
+    MoveRuleUp(usize),
+    MoveRuleDown(usize),
     ToggleRule(String),
+    DeleteRule(String),
+    // Settings & Debug
+    Theme(ThemeOption),
+    AccentPreset(Rgb),
+    Language(LangOption),
+    Autostart(bool),
+    StartMinimized(bool),
+    Notifications(bool),
+    Pause(bool),
+    ShowDebug(bool),
+    ClearDebug,
+    CopyDebug,
 }
 
-/// The application state.
+/// The GUI application state.
 pub struct App {
     lang: Lang,
+    system_dark: bool,
     theme_choice: ThemeChoice,
     accent: Color,
     tab: Tab,
@@ -272,79 +252,88 @@ pub struct App {
     config: AppConfig,
     selected: usize,
     status: String,
-    debug: Vec<String>,
-    dpi_x: u16,
-    dpi_y: u16,
-    polling: u16,
-    lod: Lod,
-    motion_sync: bool,
-    ripple: bool,
-    angle_snap: bool,
-    glass: bool,
-    angle_tuning: u8,
+    debug_flag: bool,
+    packets: Vec<PacketLogEntry>,
+    copied_notice: bool,
+    mock: bool,
+    // Active device editable parameters
+    param: MouseParam,
+    active_stage: usize,
+    link_xy: bool,
+    dpi_x_input: String,
+    dpi_y_input: String,
     sleep_time: u16,
-    key_delay: u8,
-    buttons: MouseKeyMap,
-    brightness: u8,
-    light_mode: u8,
+    lighting: Lighting,
     color_hex: String,
+    buttons: MouseKeyMap,
+    // Debounce & flush tracking
+    param_dirty: bool,
+    sleep_dirty: bool,
+    lighting_dirty: bool,
+    debounce_deadline: Option<Instant>,
+    flash_poll_until: Option<Instant>,
+    // Profile & Monitored App state
     profile_name: String,
     rule_name: String,
     rule_exe: String,
     rule_trigger: TriggerMode,
     rule_profile: Option<String>,
-    mock: bool,
+    show_app_picker: bool,
+    discovered_apps: Vec<DiscoveredApp>,
+    app_search: String,
 }
 
 impl App {
     /// Creates the window state and loads the daemon snapshot.
     #[must_use]
-    pub fn new(mock: bool, debug: bool) -> Self {
+    pub fn new(mock: bool, debug_flag: bool) -> Self {
         let mut app = Self {
             lang: Lang::system(),
+            system_dark: system_prefers_dark(),
             theme_choice: ThemeChoice::System,
-            accent: Color::from_rgb(0.12, 0.56, 1.0),
+            accent: Color::from_rgb8(0x25, 0x63, 0xEB),
             tab: Tab::Performance,
             state: DaemonState::default(),
             profiles: Vec::new(),
             config: AppConfig::default(),
             selected: 0,
             status: String::new(),
-            debug: Vec::new(),
-            dpi_x: 800,
-            dpi_y: 800,
-            polling: 1000,
-            lod: Lod::Low,
-            motion_sync: true,
-            ripple: true,
-            angle_snap: false,
-            glass: false,
-            angle_tuning: 0,
+            debug_flag,
+            packets: Vec::new(),
+            copied_notice: false,
+            mock,
+            param: MouseParam::default(),
+            active_stage: 1,
+            link_xy: true,
+            dpi_x_input: "800".to_owned(),
+            dpi_y_input: "800".to_owned(),
             sleep_time: 300,
-            key_delay: 4,
-            buttons: MouseKeyMap::default(),
-            brightness: 80,
-            light_mode: 1,
+            lighting: Lighting::default(),
             color_hex: "#1E90FF".to_owned(),
+            buttons: MouseKeyMap::default(),
+            param_dirty: false,
+            sleep_dirty: false,
+            lighting_dirty: false,
+            debounce_deadline: None,
+            flash_poll_until: None,
             profile_name: String::new(),
             rule_name: String::new(),
             rule_exe: String::new(),
             rule_trigger: TriggerMode::WhileProcessRunning,
             rule_profile: None,
-            mock,
+            show_app_picker: false,
+            discovered_apps: Vec::new(),
+            app_search: String::new(),
         };
-        if debug {
-            app.debug.push("debug logging enabled".to_owned());
-        }
-        // The window can open before the daemon has finished scanning HID
-        // interfaces, so retry instead of showing "daemon is not running".
+
+        // Retry briefly if `--ui` opened before the daemon finished its initial HID scan.
         for attempt in 0..8 {
-            app.reload();
+            app.reload(true);
             if app.state.running && !app.state.devices.is_empty() {
                 break;
             }
             if attempt < 7 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
         app
@@ -354,12 +343,46 @@ impl App {
         translate(self.lang, key)
     }
 
-    fn reload(&mut self) {
+    fn tokens(&self) -> Tokens {
+        Tokens::from_choice(self.theme_choice, self.system_dark, self.accent)
+    }
+
+    fn current_device(&self) -> Option<&DeviceSnapshot> {
+        self.state.devices.get(self.selected)
+    }
+
+    fn current_caps(&self) -> DeviceCapability {
+        self.current_device()
+            .and_then(|dev| find_model_by_id(&dev.model_id))
+            .map(|model| model.caps)
+            .unwrap_or(SA_MH01)
+    }
+
+    fn debug_visible(&self) -> bool {
+        self.debug_flag || self.config.debug_tab
+    }
+
+    fn reload(&mut self, sync_controls: bool) {
+        if let Ok(Response::Config(config)) = call(&Request::GetConfig) {
+            self.config = *config;
+            self.theme_choice = self.config.theme;
+            self.lang = Lang::resolve(self.config.language);
+            self.accent = Color::from_rgb8(
+                self.config.accent.r,
+                self.config.accent.g,
+                self.config.accent.b,
+            );
+        }
         match call(&Request::GetState) {
             Ok(Response::State(state)) => {
                 self.state = *state;
                 self.status.clear();
-                self.sync_from_device();
+                if self.selected >= self.state.devices.len() {
+                    self.selected = 0;
+                }
+                if sync_controls && self.debounce_deadline.is_none() {
+                    self.sync_from_device();
+                }
             }
             Ok(Response::Error { message }) => self.status = message,
             Ok(_) => {}
@@ -368,15 +391,40 @@ impl App {
         if let Ok(Response::Profiles(profiles)) = call(&Request::ListProfiles) {
             self.profiles = profiles;
         }
+        if self.tab == Tab::Debug || self.debug_visible() {
+            self.reload_debug_log();
+        }
+    }
+
+    fn reload_debug_log(&mut self) {
+        if let Ok(Response::DebugLog(entries)) = call(&Request::GetDebugLog) {
+            self.packets = entries;
+        }
     }
 
     fn sync_from_device(&mut self) {
         let Some(device) = self.state.devices.get(self.selected) else {
             return;
         };
-        self.dpi_x = device.dpi_x;
-        self.dpi_y = device.dpi_y;
-        self.polling = device.polling_rate;
+        self.param = device.param.clone();
+        self.link_xy = !self.param.split_xy && self.param.cpi_x == self.param.cpi_y;
+        self.dpi_x_input = self.param.cpi_x.to_string();
+        self.dpi_y_input = self.param.cpi_y.to_string();
+        if let Some(idx) = self
+            .param
+            .dpi_levels
+            .iter()
+            .position(|v| *v == u32::from(self.param.cpi_x))
+        {
+            self.active_stage = idx;
+        }
+        self.sleep_time = device.sleep_time;
+        self.lighting = device.lighting;
+        self.color_hex = format!(
+            "#{:02X}{:02X}{:02X}",
+            self.lighting.color.r, self.lighting.color.g, self.lighting.color.b
+        );
+        self.buttons = device.buttons;
     }
 
     fn device_id(&self) -> Option<String> {
@@ -389,87 +437,282 @@ impl App {
     fn send(&mut self, request: Request) {
         match call(&request) {
             Ok(Response::Error { message }) => self.status = message,
-            Ok(_) => self.status = self.t("status.saved").to_owned(),
+            Ok(_) => {
+                self.status.clear();
+                self.flash_poll_until = Some(Instant::now() + Duration::from_millis(1400));
+            }
             Err(error) => self.status = error.to_string(),
         }
-        self.reload();
+        self.reload(true);
+    }
+
+    fn send_now_param(&mut self) {
+        if let Some(device) = self.device_id() {
+            let param = Box::new(self.param.clone());
+            self.param_dirty = false;
+            self.send(Request::SetMouseParam { device, param });
+        }
+    }
+
+    fn send_now_lighting(&mut self) {
+        if let Some(device) = self.device_id() {
+            self.lighting_dirty = false;
+            self.param.light_byte = self.lighting.to_light_byte();
+            self.send(Request::SetLighting {
+                device,
+                lighting: self.lighting,
+            });
+        }
+    }
+
+    fn schedule_param_write(&mut self) {
+        self.param_dirty = true;
+        self.debounce_deadline = Some(Instant::now() + UI_DEBOUNCE);
+    }
+
+    fn schedule_sleep_write(&mut self) {
+        self.sleep_dirty = true;
+        self.debounce_deadline = Some(Instant::now() + UI_DEBOUNCE);
+    }
+
+    fn schedule_lighting_write(&mut self) {
+        self.lighting_dirty = true;
+        self.debounce_deadline = Some(Instant::now() + UI_DEBOUNCE);
+    }
+
+    fn flush_debounced(&mut self) {
+        let Some(deadline) = self.debounce_deadline else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.debounce_deadline = None;
+        let Some(device) = self.device_id() else {
+            return;
+        };
+        if self.param_dirty {
+            self.param_dirty = false;
+            let param = Box::new(self.param.clone());
+            match call(&Request::SetMouseParam {
+                device: device.clone(),
+                param,
+            }) {
+                Ok(Response::Error { message }) => self.status = message,
+                Ok(_) => self.flash_poll_until = Some(Instant::now() + Duration::from_millis(1400)),
+                Err(error) => self.status = error.to_string(),
+            }
+        }
+        if self.sleep_dirty {
+            self.sleep_dirty = false;
+            let _ = call(&Request::SetSleepTime {
+                device: device.clone(),
+                seconds: self.sleep_time,
+            });
+            self.flash_poll_until = Some(Instant::now() + Duration::from_millis(1400));
+        }
+        if self.lighting_dirty {
+            self.lighting_dirty = false;
+            let _ = call(&Request::SetLighting {
+                device,
+                lighting: self.lighting,
+            });
+            self.flash_poll_until = Some(Instant::now() + Duration::from_millis(1400));
+        }
+        self.reload(false);
+    }
+
+    fn set_active_dpi(&mut self, x: u16, y: u16) {
+        let caps = self.current_caps();
+        let cx = caps.dpi.clamp(x);
+        let cy = if self.link_xy { cx } else { caps.dpi.clamp(y) };
+        self.param.cpi_x = cx;
+        self.param.cpi_y = cy;
+        self.param.split_xy = !self.link_xy && cx != cy;
+        if self.active_stage < self.param.dpi_levels.len() {
+            self.param.dpi_levels[self.active_stage] = u32::from(cx);
+        }
+        self.dpi_x_input = cx.to_string();
+        self.dpi_y_input = cy.to_string();
+        self.schedule_param_write();
+    }
+
+    fn persist_config(&mut self) {
+        let config = self.config.clone();
+        self.send(Request::SetConfig {
+            config: Box::new(config),
+        });
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        if self.debounce_deadline.is_some() || self.flash_poll_until.is_some() {
+            return Subscription::run(tick_100ms_stream);
+        }
+        if self.tab == Tab::Debug {
+            return Subscription::run(debug_1000ms_stream);
+        }
+        Subscription::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(tab) => {
                 self.tab = tab;
-                self.reload();
+                self.copied_notice = false;
+                self.reload(true);
             }
             Message::Device(index) => {
                 self.selected = index;
                 self.sync_from_device();
             }
-            Message::Refresh => self.reload(),
-            Message::DpiX(value) => self.dpi_x = value,
-            Message::DpiY(value) => self.dpi_y = value,
-            Message::DpiCommit => {
-                if let Some(device) = self.device_id() {
-                    self.send(Request::SetDpi {
-                        device,
-                        dpi_x: self.dpi_x,
-                        dpi_y: self.dpi_y,
+            Message::Refresh => self.reload(true),
+            Message::Tick => {
+                self.flush_debounced();
+                if let Some(until) = self.flash_poll_until
+                    && Instant::now() >= until
+                {
+                    self.flash_poll_until = None;
+                    self.reload(false);
+                }
+            }
+            Message::PollDebug => self.reload_debug_log(),
+            Message::SelectDpiStage(idx) => {
+                self.active_stage = idx;
+                let stage_val = self
+                    .param
+                    .dpi_levels
+                    .get(idx)
+                    .copied()
+                    .filter(|v| *v > 0)
+                    .unwrap_or(u32::from(self.param.cpi_x));
+                let cpi = u16::try_from(stage_val).unwrap_or(self.param.cpi_x);
+                self.set_active_dpi(cpi, cpi);
+            }
+            Message::CycleStageColor(idx) => {
+                if let Some(slot) = self.param.level_colors.get_mut(idx) {
+                    *slot = (*slot % 7) + 1;
+                    self.schedule_param_write();
+                }
+            }
+            Message::DpiX(value) => self.set_active_dpi(value, self.param.cpi_y),
+            Message::DpiY(value) => self.set_active_dpi(self.param.cpi_x, value),
+            Message::DpiXInput(raw) => {
+                self.dpi_x_input = raw.clone();
+                if let Ok(parsed) = raw.trim().parse::<u16>() {
+                    let caps = self.current_caps();
+                    if parsed >= caps.dpi.min && parsed <= caps.dpi.max {
+                        self.set_active_dpi(parsed, self.param.cpi_y);
+                    }
+                }
+            }
+            Message::DpiYInput(raw) => {
+                self.dpi_y_input = raw.clone();
+                if let Ok(parsed) = raw.trim().parse::<u16>() {
+                    let caps = self.current_caps();
+                    if parsed >= caps.dpi.min && parsed <= caps.dpi.max {
+                        self.set_active_dpi(self.param.cpi_x, parsed);
+                    }
+                }
+            }
+            Message::StepDpiX(delta) => {
+                let next = (i32::from(self.param.cpi_x) + delta).max(0) as u16;
+                self.set_active_dpi(next, self.param.cpi_y);
+            }
+            Message::StepDpiY(delta) => {
+                let next = (i32::from(self.param.cpi_y) + delta).max(0) as u16;
+                self.set_active_dpi(self.param.cpi_x, next);
+            }
+            Message::ToggleLinkXy(linked) => {
+                self.link_xy = linked;
+                let x = self.param.cpi_x;
+                let y = if linked { x } else { self.param.cpi_y };
+                self.set_active_dpi(x, y);
+            }
+            Message::Polling(rate) => {
+                self.param.polling_rate = rate;
+                self.send_now_param();
+            }
+            Message::Lod(lod) => {
+                self.param.lod = lod.as_u8();
+                self.send_now_param();
+            }
+            Message::PowerMode(mode) => {
+                self.param.power_mode = mode.as_u8();
+                self.send_now_param();
+            }
+            Message::MotionSync(value) => {
+                self.param.motion_sync = value;
+                self.send_now_param();
+            }
+            Message::Ripple(value) => {
+                self.param.ripple_control = value;
+                self.send_now_param();
+            }
+            Message::AngleSnap(value) => {
+                self.param.angle_snapping = value;
+                self.send_now_param();
+            }
+            Message::Glass(value) => {
+                self.param.glass_mode = value;
+                self.send_now_param();
+            }
+            Message::AngleTuning(value) => {
+                self.param.angle_tuning = value;
+                self.schedule_param_write();
+            }
+            Message::SleepMinutes(minutes) => {
+                self.sleep_time = u16::from(minutes) * 60;
+                self.schedule_sleep_write();
+            }
+            Message::KeyDelay(ms) => {
+                if self.param.key_delays.is_empty() {
+                    self.param.key_delays = vec![ms; 8];
+                } else {
+                    self.param.key_delays.fill(ms);
+                }
+                self.schedule_param_write();
+            }
+            Message::Brightness(value) => {
+                self.lighting.brightness = value;
+                self.schedule_lighting_write();
+            }
+            Message::LightPreset(mode) => {
+                self.lighting.mode = mode;
+                self.send_now_lighting();
+            }
+            Message::LightColorBits(bits) => {
+                let rgb = Lighting::rgb_from_bits(bits);
+                self.lighting.color = rgb;
+                self.color_hex = format!("#{:02X}{:02X}{:02X}", rgb.r, rgb.g, rgb.b);
+                self.send_now_lighting();
+            }
+            Message::LightAutoOff(enabled) => {
+                self.lighting.auto_off = enabled;
+                self.send_now_lighting();
+            }
+            Message::ColorHex(value) => {
+                self.color_hex = value.clone();
+                if let Some(rgb) = parse_hex_rgb(&value) {
+                    self.lighting.color = rgb;
+                    self.schedule_lighting_write();
+                }
+            }
+            Message::ProfileName(value) => self.profile_name = value,
+            Message::ApplyProfile(id) => self.send(Request::ApplyProfile { id }),
+            Message::UpdateProfile(id) => {
+                if let Some(existing) = self.profiles.iter().find(|p| p.id == id).cloned() {
+                    let mut updated = existing;
+                    updated.mouse = Some(self.param.clone());
+                    updated.buttons = Some(self.buttons);
+                    updated.lighting = Some(self.lighting);
+                    updated.sleep_time = Some(self.sleep_time);
+                    self.send(Request::SaveProfile {
+                        profile: Box::new(updated),
                     });
                 }
             }
-            Message::Polling(rate) => {
-                self.polling = rate;
-                if let Some(device) = self.device_id() {
-                    self.send(Request::SetPollingRate { device, rate });
-                }
-            }
-            Message::Lod(option) => self.lod = option.0,
-            Message::MotionSync(value) => self.motion_sync = value,
-            Message::Ripple(value) => self.ripple = value,
-            Message::AngleSnap(value) => self.angle_snap = value,
-            Message::Glass(value) => self.glass = value,
-            Message::AngleTuning(value) => self.angle_tuning = value,
-            Message::SleepTime(value) => self.sleep_time = value,
-            Message::KeyDelay(value) => self.key_delay = value,
-            Message::Brightness(value) => self.brightness = value,
-            Message::LightMode(value) => self.light_mode = value,
-            Message::ColorHex(value) => self.color_hex = value,
-            Message::ProfileName(value) => self.profile_name = value,
-            Message::ApplyProfile(id) => self.send(Request::ApplyProfile { id }),
             Message::DeleteProfile(id) => self.send(Request::DeleteProfile { id }),
-            Message::SaveProfile => {
-                let name = if self.profile_name.trim().is_empty() {
-                    "Profile".to_owned()
-                } else {
-                    self.profile_name.trim().to_owned()
-                };
-                let Some(device) = self.state.devices.get(self.selected) else {
-                    return Task::none();
-                };
-                let mut profile = Profile::new(
-                    rawm_profiles::model::slugify(&name),
-                    name,
-                    device.model_id.clone(),
-                );
-                let param = rawm_protocol::mouse::MouseParam {
-                    cpi_x: self.dpi_x,
-                    cpi_y: self.dpi_y,
-                    polling_rate: self.polling,
-                    lod: self.lod.as_u8(),
-                    motion_sync: self.motion_sync,
-                    ripple_control: self.ripple,
-                    angle_snapping: self.angle_snap,
-                    glass_mode: self.glass,
-                    angle_tuning: self.angle_tuning,
-                    ..rawm_protocol::mouse::MouseParam::default()
-                };
-                profile.mouse = Some(param);
-                profile.buttons = Some(self.buttons);
-                self.send(Request::SaveProfile {
-                    profile: Box::new(profile),
-                });
-                self.profile_name.clear();
-            }
+            Message::SaveProfile => self.save_new_profile(),
             Message::SaveOnboard => {
                 if let Some(device) = self.device_id() {
                     self.send(Request::SaveToOnboard { device });
@@ -485,415 +728,1707 @@ impl App {
                     self.send(Request::Reboot { device });
                 }
             }
+            Message::DefaultProfile(option) => {
+                self.config.auto_profiles_default = option.id;
+                self.persist_config();
+            }
+            Message::AutoProfiles(value) => {
+                self.config.auto_profiles_enabled = value;
+                self.persist_config();
+            }
+            Message::LocateAppsBrowse => {
+                self.discovered_apps = discover_installed_apps();
+                self.app_search.clear();
+                self.show_app_picker = true;
+            }
+            Message::LocateAppsClose => self.show_app_picker = false,
+            Message::AppSearch(value) => self.app_search = value,
+            Message::PickDiscoveredApp(app_entry) => {
+                self.add_rule_for(app_entry.name, app_entry.process);
+                self.show_app_picker = false;
+            }
+            Message::BrowseExeFile => {
+                if let Some((name, stem, _path)) = browse_executable(self.t("label.select_exe")) {
+                    self.add_rule_for(name, stem);
+                }
+            }
+            Message::RuleName(value) => self.rule_name = value,
+            Message::RuleExe(value) => self.rule_exe = value,
+            Message::RuleTrigger(option) => self.rule_trigger = option.0,
+            Message::AddManualRule => {
+                let exe = self.rule_exe.trim().to_owned();
+                if !exe.is_empty() {
+                    let name = if self.rule_name.trim().is_empty() {
+                        exe.clone()
+                    } else {
+                        self.rule_name.trim().to_owned()
+                    };
+                    self.add_rule_for(name, exe);
+                    self.rule_name.clear();
+                    self.rule_exe.clear();
+                }
+            }
+            Message::SetRuleProfile(rule_id, option) => {
+                if let Some(rule) = self.config.rules.iter_mut().find(|r| r.id == rule_id)
+                    && let Some(profile_id) = option.id
+                {
+                    let model_id = self
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id)
+                        .map(|p| p.model_id.clone())
+                        .unwrap_or_default();
+                    rule.profiles = vec![RuleProfile {
+                        model_id,
+                        profile_id,
+                    }];
+                    self.persist_config();
+                }
+            }
+            Message::SetRuleTrigger(rule_id, option) => {
+                if let Some(rule) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
+                    rule.trigger = option.0;
+                    self.persist_config();
+                }
+            }
+            Message::MoveRuleUp(idx) => {
+                if idx > 0 && idx < self.config.rules.len() {
+                    self.config.rules.swap(idx - 1, idx);
+                    self.persist_config();
+                }
+            }
+            Message::MoveRuleDown(idx) => {
+                if idx + 1 < self.config.rules.len() {
+                    self.config.rules.swap(idx, idx + 1);
+                    self.persist_config();
+                }
+            }
+            Message::ToggleRule(id) => {
+                if let Some(rule) = self.config.rules.iter_mut().find(|r| r.id == id) {
+                    rule.enabled = !rule.enabled;
+                    self.persist_config();
+                }
+            }
+            Message::DeleteRule(id) => {
+                self.config.rules.retain(|r| r.id != id);
+                self.persist_config();
+            }
             Message::Theme(option) => {
                 self.theme_choice = option.0;
                 self.config.theme = option.0;
-                self.persist();
+                self.persist_config();
+            }
+            Message::AccentPreset(rgb) => {
+                self.config.accent = rgb;
+                self.accent = Color::from_rgb8(rgb.r, rgb.g, rgb.b);
+                self.persist_config();
             }
             Message::Language(option) => {
                 self.config.language = option.0;
                 self.lang = Lang::resolve(option.0);
-                self.persist();
+                self.persist_config();
             }
             Message::Autostart(value) => {
                 self.config.launch_at_startup = value;
                 if let Err(error) = rawm_platform::autostart::set_enabled(value) {
                     self.status = error.to_string();
                 }
-                self.persist();
+                self.persist_config();
             }
             Message::StartMinimized(value) => {
                 self.config.start_minimized = value;
-                self.persist();
+                self.persist_config();
             }
             Message::Notifications(value) => {
                 self.config.notifications = value;
-                self.persist();
+                self.persist_config();
             }
             Message::Pause(value) => {
                 self.config.auto_profiles_paused = value;
-                self.persist();
+                self.persist_config();
             }
-            Message::AutoProfiles(value) => {
-                self.config.auto_profiles_enabled = value;
-                self.persist();
-            }
-            Message::DefaultProfile(option) => {
-                self.config.auto_profiles_default = option.id;
-                self.persist();
-            }
-            Message::RuleName(value) => self.rule_name = value,
-            Message::RuleExe(value) => self.rule_exe = value,
-            Message::RuleTrigger(option) => self.rule_trigger = option.0,
-            Message::RuleProfile(option) => self.rule_profile = option.id,
-            Message::AddRule => self.add_rule(),
-            Message::DeleteRule(id) => {
-                self.config.rules.retain(|rule| rule.id != id);
-                self.persist();
-            }
-            Message::ToggleRule(id) => {
-                if let Some(rule) = self.config.rules.iter_mut().find(|rule| rule.id == id) {
-                    rule.enabled = !rule.enabled;
+            Message::ShowDebug(value) => {
+                self.config.debug_tab = value;
+                if !value && !self.debug_flag && self.tab == Tab::Debug {
+                    self.tab = Tab::Performance;
                 }
-                self.persist();
+                self.persist_config();
+            }
+            Message::ClearDebug => {
+                let _ = call(&Request::ClearDebugLog);
+                self.packets.clear();
+                self.copied_notice = false;
+            }
+            Message::CopyDebug => {
+                let text_dump = self
+                    .packets
+                    .iter()
+                    .map(|p| {
+                        let dir = match p.direction {
+                            PacketDirection::Tx => "TX",
+                            PacketDirection::Rx => "RX",
+                        };
+                        format!(
+                            "[{}] {} {} | {} | {}",
+                            p.unix_ms, dir, p.device, p.summary, p.hex
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.copied_notice = true;
+                return clipboard::write(text_dump);
             }
         }
         Task::none()
     }
 
-    fn add_rule(&mut self) {
-        let exe = self.rule_exe.trim().to_owned();
-        if exe.is_empty() {
-            self.status = "application is required".to_owned();
-            return;
-        }
-        let name = if self.rule_name.trim().is_empty() {
-            exe.clone()
+    fn save_new_profile(&mut self) {
+        let name = if self.profile_name.trim().is_empty() {
+            "Profile".to_owned()
         } else {
-            self.rule_name.trim().to_owned()
+            self.profile_name.trim().to_owned()
         };
+        let Some(device) = self.current_device() else {
+            return;
+        };
+        let mut profile = Profile::new(
+            rawm_profiles::model::slugify(&name),
+            name,
+            device.model_id.clone(),
+        );
+        profile.mouse = Some(self.param.clone());
+        profile.buttons = Some(self.buttons);
+        profile.lighting = Some(self.lighting);
+        profile.sleep_time = Some(self.sleep_time);
+        self.send(Request::SaveProfile {
+            profile: Box::new(profile),
+        });
+        self.profile_name.clear();
+    }
+
+    fn add_rule_for(&mut self, name: String, exe: String) {
         let profile_id = self
             .rule_profile
             .clone()
-            .or_else(|| self.profiles.first().map(|profile| profile.id.clone()));
-        let mut bindings = Vec::new();
-        if let Some(profile_id) = profile_id {
+            .or_else(|| self.state.active_profile.clone())
+            .or_else(|| self.profiles.first().map(|p| p.id.clone()));
+        let binding = profile_id.map(|profile_id| {
             let model_id = self
                 .profiles
                 .iter()
-                .find(|profile| profile.id == profile_id)
-                .map(|profile| profile.model_id.clone())
+                .find(|p| p.id == profile_id)
+                .map(|p| p.model_id.clone())
+                .or_else(|| self.current_device().map(|d| d.model_id.clone()))
                 .unwrap_or_default();
-            bindings.push(RuleProfile {
+            RuleProfile {
                 model_id,
                 profile_id,
-            });
-        }
-        self.config.rules.push(Rule::new(
-            name,
-            exe,
-            self.rule_trigger,
-            bindings.into_iter().next(),
-        ));
-        self.rule_name.clear();
-        self.rule_exe.clear();
-        self.persist();
-    }
-
-    fn persist(&mut self) {
-        let config = self.config.clone();
-        self.send(Request::SetConfig {
-            config: Box::new(config),
+            }
         });
+        self.config
+            .rules
+            .push(Rule::new(name, exe, self.rule_trigger, binding));
+        self.persist_config();
     }
 
     fn theme(&self) -> Theme {
-        let dark = match self.theme_choice {
-            ThemeChoice::Light => false,
-            ThemeChoice::Dark => true,
-            ThemeChoice::System => true,
-        };
-        let palette = if dark {
+        let tokens = self.tokens();
+        Theme::custom(
+            "OpenRawmHub".to_owned(),
             theme::Palette {
-                background: Color::from_rgb(0.07, 0.08, 0.10),
-                text: Color::from_rgb(0.92, 0.93, 0.95),
-                primary: self.accent,
-                warning: Color::from_rgb(0.95, 0.65, 0.20),
-                success: Color::from_rgb(0.20, 0.80, 0.45),
-                danger: Color::from_rgb(0.90, 0.32, 0.32),
-            }
+                background: tokens.window_bg,
+                text: tokens.text,
+                primary: tokens.accent,
+                warning: tokens.warning,
+                success: tokens.success,
+                danger: tokens.danger,
+            },
+        )
+    }
+
+    fn sidebar(&self, tokens: Tokens) -> Element<'_, Message> {
+        let device = self.current_device();
+        let short_name = device
+            .map(|d| short_model_name(&d.model_name))
+            .unwrap_or_else(|| self.t("device.none").to_owned());
+        let conn_badge = if self.mock {
+            self.t("status.mock")
         } else {
-            theme::Palette {
-                background: Color::from_rgb(0.96, 0.97, 0.99),
-                text: Color::from_rgb(0.10, 0.11, 0.13),
-                primary: self.accent,
-                warning: Color::from_rgb(0.95, 0.65, 0.20),
-                success: Color::from_rgb(0.10, 0.60, 0.30),
-                danger: Color::from_rgb(0.80, 0.20, 0.20),
+            match device.map(|d| d.transport) {
+                Some(Transport::Wireless24G) => "2.4G",
+                Some(Transport::Wired) => "USB",
+                None => "—",
             }
         };
-        Theme::custom("OpenRawmHub".to_owned(), palette)
-    }
+        let battery = device
+            .and_then(|d| d.battery_percent)
+            .map(|pct| {
+                if device.is_some_and(|d| d.charging) {
+                    format!("{pct}%+")
+                } else {
+                    format!("{pct}%")
+                }
+            })
+            .unwrap_or_else(|| "—".to_owned());
+        let fw = device
+            .and_then(|d| d.firmware.as_deref())
+            .map(|v| format!("FW {v}"))
+            .unwrap_or_else(|| "FW —".to_owned());
 
-    fn header(&self) -> Element<'_, Message> {
-        let refresh = button(text(self.t("label.refresh")).size(12))
-            .on_press(Message::Refresh)
-            .padding(Padding::from([5, 10]));
+        let refresh_btn = with_tooltip(
+            tokens,
+            button(text("↻").size(13).color(tokens.text_muted))
+                .on_press(Message::Refresh)
+                .padding(Padding::from([2, 7]))
+                .style(move |_, status| button::Style {
+                    background: if matches!(status, button::Status::Hovered) {
+                        Some(Background::Color(tokens.control_bg))
+                    } else {
+                        None
+                    },
+                    text_color: tokens.text_muted,
+                    border: Border {
+                        color: if matches!(status, button::Status::Hovered) {
+                            tokens.border
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: 1.0,
+                        radius: border::Radius::from(6.0),
+                    },
+                    ..button::Style::default()
+                }),
+            self.t("tip.refresh"),
+        );
 
-        // The tabs live in the title bar: the old title block wasted a third of
-        // the window height and pushed the content below the fold. The device
-        // picker moved to the footer so this row cannot overflow.
-        row![self.tabs(), hspace(), refresh]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
-    }
+        let mut dev_col = column![
+            row![
+                text(short_name).size(13).color(tokens.text),
+                hspace(),
+                refresh_btn,
+            ]
+            .align_y(Alignment::Center),
+            row![
+                pill_badge(
+                    conn_badge,
+                    if device.is_some() {
+                        tokens.accent_soft
+                    } else {
+                        tokens.control_bg
+                    },
+                    if device.is_some() {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    },
+                    true,
+                ),
+                text(battery)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(tokens.text),
+                hspace(),
+                text(fw)
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(tokens.text_muted),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
 
-    fn tabs(&self) -> Element<'_, Message> {
-        let mut bar = row![].spacing(6);
-        for tab in Tab::ALL {
-            let selected = tab == self.tab;
-            let label = text(self.t(tab.key())).size(13);
-            let button = button(label)
-                .on_press(Message::Tab(tab))
-                .padding(Padding::from([6, 14]))
-                .style(move |theme, status| tab_style(theme, status, selected));
-            bar = bar.push(button);
+        if self.state.devices.len() > 1 {
+            let options: Vec<DeviceOption> = self
+                .state
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(index, d)| DeviceOption {
+                    index,
+                    label: short_model_name(&d.model_name),
+                })
+                .collect();
+            let selected = options.get(self.selected).cloned();
+            dev_col = dev_col.push(
+                pick_list(options, selected, |opt: DeviceOption| {
+                    Message::Device(opt.index)
+                })
+                .width(Length::Fill)
+                .text_size(11),
+            );
         }
-        bar.into()
+
+        let device_card = container(dev_col)
+            .padding(10)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(tokens.card_bg)),
+                border: Border {
+                    color: tokens.border,
+                    width: 1.0,
+                    radius: border::Radius::from(9.0),
+                },
+                ..container::Style::default()
+            });
+
+        let mut nav = column![].spacing(3);
+        for tab in Tab::PRIMARY {
+            nav = nav.push(sidebar_nav_button(
+                tokens,
+                self.t(tab.key()),
+                self.tab == tab,
+                Message::Tab(tab),
+            ));
+        }
+
+        let profile_label = self
+            .state
+            .active_profile_name
+            .clone()
+            .unwrap_or_else(|| self.t("label.none").to_owned());
+        let is_auto = self.state.active_rule.is_some();
+
+        let mut profile_row = row![text(profile_label).size(11).color(tokens.text), hspace(),]
+            .align_y(Alignment::Center);
+        if is_auto {
+            profile_row = profile_row.push(pill_badge(
+                self.t("label.auto"),
+                tokens.accent,
+                tokens.accent_text,
+                true,
+            ));
+        }
+        let active_profile_box = container(
+            column![
+                text(self.t("label.active_profile"))
+                    .size(10)
+                    .color(tokens.text_muted),
+                profile_row,
+            ]
+            .spacing(3),
+        )
+        .padding(Padding::from([7, 9]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.card_bg)),
+            border: Border {
+                color: if is_auto {
+                    tokens.accent
+                } else {
+                    tokens.border
+                },
+                width: 1.0,
+                radius: border::Radius::from(8.0),
+            },
+            ..container::Style::default()
+        });
+
+        let mut bottom_nav = column![
+            active_profile_box,
+            sidebar_nav_button(
+                tokens,
+                self.t(Tab::Settings.key()),
+                self.tab == Tab::Settings,
+                Message::Tab(Tab::Settings),
+            ),
+        ]
+        .spacing(4);
+
+        if self.debug_visible() {
+            bottom_nav = bottom_nav.push(sidebar_nav_button(
+                tokens,
+                self.t(Tab::Debug.key()),
+                self.tab == Tab::Debug,
+                Message::Tab(Tab::Debug),
+            ));
+        }
+
+        let sidebar_body = column![device_card, nav, vspace(), bottom_nav]
+            .spacing(12)
+            .padding(12)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        row![
+            container(sidebar_body)
+                .width(Length::Fixed(190.0))
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.sidebar_bg)),
+                    ..container::Style::default()
+                }),
+            container(text(""))
+                .width(Length::Fixed(1.0))
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.border)),
+                    ..container::Style::default()
+                }),
+        ]
+        .height(Length::Fill)
+        .into()
     }
 
-    fn performance(&self) -> Element<'_, Message> {
-        let dpi = card(
-            self.t("label.dpi_x"),
-            column![
-                row![
-                    text(format!("{}", self.dpi_x)).size(13),
-                    hspace(),
-                    button(text(self.t("label.apply")).size(12))
-                        .on_press(Message::DpiCommit)
-                        .padding(Padding::from([4, 10])),
-                ]
-                .align_y(Alignment::Center),
-                slider(50..=26_000, self.dpi_x, Message::DpiX),
-                text(self.t("label.dpi_y")).size(12),
-                slider(50..=26_000, self.dpi_y, Message::DpiY),
+    fn performance(&self, tokens: Tokens) -> Element<'_, Message> {
+        let caps = self.current_caps();
+        let syncing =
+            self.debounce_deadline.is_some() || self.current_device().is_some_and(|d| d.syncing);
+
+        let sync_pill = if syncing {
+            pill_badge(
+                self.t("status.syncing"),
+                Color {
+                    a: 0.18,
+                    ..tokens.warning
+                },
+                tokens.warning,
+                false,
+            )
+        } else {
+            pill_badge(
+                self.t("status.saved"),
+                Color {
+                    a: 0.15,
+                    ..tokens.success
+                },
+                tokens.success,
+                false,
+            )
+        };
+
+        let dpi_header = row![
+            text(self.t("label.dpi")).size(12).color(tokens.text_muted),
+            hspace(),
+            sync_pill,
+        ]
+        .align_y(Alignment::Center)
+        .into();
+
+        // Horizontal strip of clickable DPI stage pills (stage #, value, colour dot).
+        let stage_count = usize::from(caps.dpi.stages.max(4)).min(self.param.dpi_levels.len());
+        let active_count = self.param.dpi_levels[..stage_count]
+            .iter()
+            .enumerate()
+            .filter(|(i, val)| *i < 4 || **val > 0)
+            .count()
+            .max(1);
+
+        let mut stages_row = row![].spacing(6).width(Length::Fill);
+        for idx in 0..active_count {
+            let val = self.param.dpi_levels[idx];
+            let selected = idx == self.active_stage;
+            let color_idx = self
+                .param
+                .level_colors
+                .get(idx)
+                .copied()
+                .unwrap_or((idx as u8 % 7) + 1);
+            let dot_color = stage_color(color_idx);
+
+            let dot = button(
+                container(text(""))
+                    .width(Length::Fixed(8.0))
+                    .height(Length::Fixed(8.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(dot_color)),
+                        border: Border {
+                            radius: border::Radius::from(4.0),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+            )
+            .on_press(Message::CycleStageColor(idx))
+            .padding(2)
+            .style(|_, _| button::Style {
+                background: None,
+                ..button::Style::default()
+            });
+
+            let label_row = row![
+                dot,
+                text(format!("#{}", idx + 1))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(if selected {
+                        tokens.accent_text
+                    } else {
+                        tokens.text_muted
+                    }),
+                text(format!("{val}"))
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(if selected {
+                        tokens.accent_text
+                    } else {
+                        tokens.text
+                    }),
             ]
-            .spacing(8),
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            let stage_btn = button(container(label_row).center_x(Length::Fill))
+                .on_press(Message::SelectDpiStage(idx))
+                .width(Length::Fill)
+                .padding(Padding::from([5, 6]))
+                .style(move |_, status| {
+                    let bg = if selected {
+                        tokens.accent
+                    } else if matches!(status, button::Status::Hovered) {
+                        tokens.control_hover
+                    } else {
+                        tokens.control_bg
+                    };
+                    button::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border {
+                            color: if selected {
+                                tokens.accent
+                            } else {
+                                tokens.border
+                            },
+                            width: 1.0,
+                            radius: border::Radius::from(7.0),
+                        },
+                        ..button::Style::default()
+                    }
+                });
+            stages_row = stages_row.push(with_tooltip(tokens, stage_btn, self.t("tip.dpi_stage")));
+        }
+
+        let step = caps.dpi.step.max(50);
+        let step_i32 = i32::from(step);
+        let min_dpi = caps.dpi.min.max(50);
+        let max_dpi = caps.dpi.max.max(min_dpi);
+
+        let link_btn = with_tooltip(
+            tokens,
+            button(
+                container(
+                    text(self.t("label.link_xy"))
+                        .size(11)
+                        .color(if self.link_xy {
+                            tokens.accent_text
+                        } else {
+                            tokens.text
+                        }),
+                )
+                .center_x(Length::Fill),
+            )
+            .width(Length::Fixed(72.0))
+            .on_press(Message::ToggleLinkXy(!self.link_xy))
+            .padding(Padding::from([5, 6]))
+            .style(move |_, status| {
+                let bg = if self.link_xy {
+                    tokens.accent
+                } else if matches!(status, button::Status::Hovered) {
+                    tokens.control_hover
+                } else {
+                    tokens.control_bg
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: if self.link_xy {
+                            tokens.accent
+                        } else {
+                            tokens.border
+                        },
+                        width: 1.0,
+                        radius: border::Radius::from(7.0),
+                    },
+                    ..button::Style::default()
+                }
+            }),
+            self.t("tip.link_xy"),
         );
 
-        let polling = card(
-            self.t("label.polling"),
-            pick_list(
-                vec![125u16, 250, 500, 1000],
-                Some(self.polling),
-                Message::Polling,
-            ),
+        let x_label = if self.link_xy {
+            self.t("label.dpi")
+        } else {
+            self.t("label.dpi_x")
+        };
+
+        let x_editor = row![
+            text(x_label)
+                .size(11)
+                .color(tokens.text_muted)
+                .width(Length::Fixed(56.0)),
+            neutral_button(tokens, "−", 13, [4, 9], Some(Message::StepDpiX(-step_i32))),
+            themed_slider(tokens, min_dpi..=max_dpi, self.param.cpi_x, Message::DpiX)
+                .step(step)
+                .width(Length::Fill),
+            neutral_button(tokens, "+", 13, [4, 9], Some(Message::StepDpiX(step_i32))),
+            text_input("800", &self.dpi_x_input)
+                .on_input(Message::DpiXInput)
+                .font(Font::MONOSPACE)
+                .size(12)
+                .width(Length::Fixed(64.0))
+                .padding(Padding::from([5, 7])),
+            link_btn,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut dpi_body = column![stages_row, x_editor].spacing(8);
+        if !self.link_xy {
+            let y_editor = row![
+                text(self.t("label.dpi_y"))
+                    .size(11)
+                    .color(tokens.text_muted)
+                    .width(Length::Fixed(56.0)),
+                neutral_button(tokens, "−", 13, [4, 9], Some(Message::StepDpiY(-step_i32))),
+                themed_slider(tokens, min_dpi..=max_dpi, self.param.cpi_y, Message::DpiY)
+                    .step(step)
+                    .width(Length::Fill),
+                neutral_button(tokens, "+", 13, [4, 9], Some(Message::StepDpiY(step_i32))),
+                text_input("800", &self.dpi_y_input)
+                    .on_input(Message::DpiYInput)
+                    .font(Font::MONOSPACE)
+                    .size(12)
+                    .width(Length::Fixed(64.0))
+                    .padding(Padding::from([5, 7])),
+                iced::widget::Space::new().width(Length::Fixed(72.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            dpi_body = dpi_body.push(y_editor);
+        }
+
+        let dpi_card = style::card_with(tokens, 11, dpi_header, dpi_body);
+
+        // Left column: Polling Rate, Lift-off Distance, Power Mode segmented buttons.
+        let mut polling_row = row![].spacing(5).width(Length::Fill);
+        let rates: &[u16] = if caps.polling_rates.is_empty() {
+            &[125, 250, 500, 1000]
+        } else {
+            caps.polling_rates
+        };
+        for &rate in rates {
+            let label = if rate >= 2000 && rate % 1000 == 0 {
+                format!("{}K", rate / 1000)
+            } else {
+                format!("{rate}")
+            };
+            polling_row = polling_row.push(segmented_button(
+                tokens,
+                label,
+                self.param.polling_rate == rate,
+                true,
+                Message::Polling(rate),
+            ));
+        }
+        let polling_card = with_tooltip(
+            tokens,
+            compact_card(tokens, self.t("label.polling"), polling_row),
+            self.t("tip.polling"),
         );
 
-        let lod = card(
-            self.t("label.lod"),
-            pick_list(
-                vec![
-                    LodOption(Lod::Low),
-                    LodOption(Lod::Medium),
-                    LodOption(Lod::High),
-                ],
-                Some(LodOption(self.lod)),
-                Message::Lod,
-            ),
+        let lods: &[Lod] = if caps.lods.is_empty() {
+            &[Lod::Low, Lod::High]
+        } else {
+            caps.lods
+        };
+        let mut lod_row = row![].spacing(5).width(Length::Fill);
+        for &lod in lods {
+            let key = match lod {
+                Lod::Low => "lod.low",
+                Lod::Medium => "lod.medium",
+                Lod::High => "lod.high",
+            };
+            lod_row = lod_row.push(segmented_button(
+                tokens,
+                self.t(key),
+                self.param.lod == lod.as_u8(),
+                false,
+                Message::Lod(lod),
+            ));
+        }
+        let lod_card = with_tooltip(
+            tokens,
+            compact_card(tokens, self.t("label.lod"), lod_row),
+            self.t("tip.lod"),
         );
 
-        let toggles = card(
-            self.t("label.motion_sync"),
+        let power_modes: &[PowerMode] = if caps.power_modes.is_empty() {
+            &PowerMode::ALL
+        } else {
+            caps.power_modes
+        };
+        let mut power_row = row![].spacing(5).width(Length::Fill);
+        for &mode in power_modes {
+            let (key, tip_key) = match mode {
+                PowerMode::Office => ("power.office", "tip.power_office"),
+                PowerMode::Lp => ("power.lp", "tip.power_lp"),
+                PowerMode::Hp => ("power.hp", "tip.power_hp"),
+                PowerMode::GamingPlus => ("power.gaming_plus", "tip.power_gaming_plus"),
+            };
+            power_row = power_row.push(with_tooltip(
+                tokens,
+                segmented_button(
+                    tokens,
+                    self.t(key),
+                    self.param.power_mode == mode.as_u8(),
+                    false,
+                    Message::PowerMode(mode),
+                ),
+                self.t(tip_key),
+            ));
+        }
+        let power_card = compact_card(tokens, self.t("label.power_mode"), power_row);
+
+        let left_col = column![polling_card, lod_card, power_card]
+            .spacing(10)
+            .width(Length::FillPortion(1));
+
+        // Right column: Sensor card (4 toggle rows + 1px dividers) & Tuning/Timings card.
+        let sensor_card = compact_card(
+            tokens,
+            self.t("label.sensor"),
             column![
-                toggle_row(
-                    self.t("label.motion_sync"),
-                    self.motion_sync,
-                    Message::MotionSync(!self.motion_sync)
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.motion_sync"),
+                        self.param.motion_sync,
+                        Message::MotionSync(!self.param.motion_sync),
+                    ),
+                    self.t("tip.motion_sync"),
                 ),
-                toggle_row(
-                    self.t("label.ripple"),
-                    self.ripple,
-                    Message::Ripple(!self.ripple)
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.ripple"),
+                        self.param.ripple_control,
+                        Message::Ripple(!self.param.ripple_control),
+                    ),
+                    self.t("tip.ripple"),
                 ),
-                toggle_row(
-                    self.t("label.angle_snap"),
-                    self.angle_snap,
-                    Message::AngleSnap(!self.angle_snap)
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.angle_snap"),
+                        self.param.angle_snapping,
+                        Message::AngleSnap(!self.param.angle_snapping),
+                    ),
+                    self.t("tip.angle_snap"),
                 ),
-                toggle_row(
-                    self.t("label.glass"),
-                    self.glass,
-                    Message::Glass(!self.glass)
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.glass"),
+                        self.param.glass_mode,
+                        Message::Glass(!self.param.glass_mode),
+                    ),
+                    self.t("tip.glass"),
                 ),
             ]
-            .spacing(10),
+            .spacing(4),
         );
 
-        let tuning = card(
-            self.t("label.angle_tuning"),
+        let sleep_mins = u8::try_from((self.sleep_time / 60).min(15)).unwrap_or(5);
+        let sleep_text = if sleep_mins == 0 {
+            self.t("label.off").to_owned()
+        } else {
+            format!("{sleep_mins} {}", self.t("label.min_unit"))
+        };
+        let key_delay = self.param.key_delays.first().copied().unwrap_or(4);
+        let angle_val = self.param.angle_tuning.min(30);
+
+        let tuning_card = compact_card(
+            tokens,
+            self.t("label.tuning"),
             column![
-                slider(0..=100, self.angle_tuning, Message::AngleTuning),
-                text(self.t("label.sleep")).size(12),
-                slider(0..=900, self.sleep_time, Message::SleepTime),
-                text(self.t("label.key_delay")).size(12),
-                slider(0..=20, self.key_delay, Message::KeyDelay),
+                with_tooltip(
+                    tokens,
+                    labeled_slider(
+                        tokens,
+                        self.t("label.angle_tuning"),
+                        format!("{angle_val}°"),
+                        0..=30u8,
+                        angle_val,
+                        Message::AngleTuning,
+                    ),
+                    self.t("tip.angle_tuning"),
+                ),
+                with_tooltip(
+                    tokens,
+                    labeled_slider(
+                        tokens,
+                        self.t("label.sleep"),
+                        sleep_text,
+                        0..=15u8,
+                        sleep_mins,
+                        Message::SleepMinutes,
+                    ),
+                    self.t("tip.sleep"),
+                ),
+                with_tooltip(
+                    tokens,
+                    labeled_slider(
+                        tokens,
+                        self.t("label.key_delay"),
+                        format!("{key_delay} {}", self.t("label.ms_unit")),
+                        0..=20u8,
+                        key_delay,
+                        Message::KeyDelay,
+                    ),
+                    self.t("tip.key_delay"),
+                ),
             ]
-            .spacing(8),
+            .spacing(7),
         );
 
-        // A single column: a two-column row made the content wider than the
-        // window, which then pushed the header and the right column off-screen.
-        column![dpi, polling, lod, toggles, tuning]
-            .spacing(12)
+        let right_col = column![sensor_card, tuning_card]
+            .spacing(10)
+            .width(Length::Fixed(315.0));
+
+        column![dpi_card, row![left_col, right_col].spacing(10)]
+            .spacing(10)
             .width(Length::Fill)
             .into()
     }
 
-    fn buttons_tab(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(8);
-        for (index, action) in self.buttons.buttons.iter().enumerate() {
-            let label = format!("M{}", index + 1);
+    fn buttons_tab(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut list = column![].spacing(6);
+        let count = usize::from(self.current_caps().buttons.max(7)).min(self.buttons.buttons.len());
+        for (index, action) in self.buttons.buttons[..count].iter().enumerate() {
+            if index > 0 {
+                list = list.push(divider(tokens));
+            }
             list = list.push(
                 row![
-                    text(label).size(13).width(Length::Fixed(40.0)),
-                    text(ActionOption(*action).to_string()).size(12),
+                    text(format!("M{}", index + 1))
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(tokens.text_muted)
+                        .width(Length::Fixed(38.0)),
+                    text(ActionOption(*action).to_string())
+                        .size(12)
+                        .color(tokens.text),
+                    hspace(),
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .padding(Padding::from([3, 0])),
             );
         }
-        column![
-            card(self.t("label.buttons"), list),
-            card(
-                self.t("label.coming_v1_1"),
-                text(self.t("label.buttons_readonly")).size(12),
-            ),
-        ]
-        .spacing(12)
+        scrollable(
+            column![
+                card(tokens, self.t("label.buttons"), list),
+                card(
+                    tokens,
+                    self.t("label.coming_v1_1"),
+                    text(self.t("label.buttons_readonly"))
+                        .size(12)
+                        .color(tokens.text_muted),
+                ),
+            ]
+            .spacing(10),
+        )
+        .height(Length::Fill)
         .into()
     }
 
-    fn lighting(&self) -> Element<'_, Message> {
-        card(
-            self.t("label.lighting"),
-            column![
-                text(self.t("label.mode")).size(12),
-                pick_list(
-                    vec![0u8, 1, 2, 3],
-                    Some(self.light_mode),
-                    Message::LightMode
-                ),
-                text(self.t("label.color")).size(12),
-                text_input("#1E90FF", &self.color_hex).on_input(Message::ColorHex),
-                text(self.t("label.brightness")).size(12),
-                slider(0..=100, self.brightness, Message::Brightness),
-            ]
-            .spacing(8),
-        )
-    }
-
-    fn profiles(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(8);
-        if self.profiles.is_empty() {
-            list = list.push(text(self.t("label.none")).size(12));
+    fn lighting(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut mode_row = row![].spacing(6).width(Length::Fill);
+        for (mode_id, key) in [
+            (0u8, "light.off"),
+            (2u8, "light.loop"),
+            (1u8, "light.static"),
+            (3u8, "light.dpi"),
+        ] {
+            mode_row = mode_row.push(segmented_button(
+                tokens,
+                self.t(key),
+                self.lighting.mode == mode_id,
+                false,
+                Message::LightPreset(mode_id),
+            ));
         }
-        for profile in &self.profiles {
-            let id = profile.id.clone();
-            let delete_id = profile.id.clone();
-            list = list.push(
-                row![
-                    text(profile.name.clone()).size(13),
-                    hspace(),
-                    button(text(self.t("label.apply")).size(12))
-                        .on_press(Message::ApplyProfile(id))
-                        .padding(Padding::from([4, 10])),
-                    button(text(self.t("label.delete")).size(12))
-                        .on_press(Message::DeleteProfile(delete_id))
-                        .padding(Padding::from([4, 10])),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+
+        // Official 8 hardware 3-bit RGB palette slots (White, Red, Green, Blue, Yellow, Cyan, Magenta, Off).
+        let active_bits = self.lighting.color_bits();
+        let mut swatches = row![].spacing(8).align_y(Alignment::Center);
+        for bits in [7u8, 4, 2, 1, 6, 3, 5, 0] {
+            let rgb = Lighting::rgb_from_bits(bits);
+            let swatch = Color::from_rgb8(rgb.r, rgb.g, rgb.b);
+            let active = active_bits == bits;
+            swatches = swatches.push(
+                button(
+                    container(text(""))
+                        .width(Length::Fixed(20.0))
+                        .height(Length::Fixed(20.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(swatch)),
+                            border: Border {
+                                color: if active { tokens.text } else { tokens.border },
+                                width: if active { 2.0 } else { 1.0 },
+                                radius: border::Radius::from(10.0),
+                            },
+                            ..container::Style::default()
+                        }),
+                )
+                .on_press(Message::LightColorBits(bits))
+                .padding(0)
+                .style(|_, _| button::Style {
+                    background: None,
+                    ..button::Style::default()
+                }),
             );
         }
 
-        let save = row![
-            text_input(self.t("label.name"), &self.profile_name).on_input(Message::ProfileName),
-            button(text(self.t("label.save_current")).size(12))
-                .on_press(Message::SaveProfile)
-                .padding(Padding::from([6, 12])),
+        let body = column![
+            with_tooltip(
+                tokens,
+                toggle_row(
+                    tokens,
+                    self.t("light.auto_off"),
+                    self.lighting.auto_off,
+                    Message::LightAutoOff(!self.lighting.auto_off),
+                ),
+                self.t("tip.light_auto_off"),
+            ),
+            divider(tokens),
+            text(self.t("label.mode")).size(11).color(tokens.text_muted),
+            with_tooltip(tokens, mode_row, self.t("tip.light_mode")),
+            with_tooltip(
+                tokens,
+                labeled_slider(
+                    tokens,
+                    self.t("label.brightness"),
+                    format!("{}%", self.lighting.brightness),
+                    0..=100u8,
+                    self.lighting.brightness,
+                    Message::Brightness,
+                ),
+                self.t("tip.light_brightness"),
+            ),
+            text(self.t("label.color"))
+                .size(11)
+                .color(tokens.text_muted),
+            row![
+                swatches,
+                hspace(),
+                text_input("#1E90FF", &self.color_hex)
+                    .on_input(Message::ColorHex)
+                    .font(Font::MONOSPACE)
+                    .size(12)
+                    .width(Length::Fixed(96.0)),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        scrollable(card(tokens, self.t("label.lighting"), body))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn profiles(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut root = column![].spacing(10);
+
+        if self.state.active_rule.is_some() {
+            root = root.push(
+                container(
+                    row![
+                        pill_badge(
+                            self.t("label.auto"),
+                            tokens.accent,
+                            tokens.accent_text,
+                            true,
+                        ),
+                        text(self.t("label.auto_flash_hint"))
+                            .size(11)
+                            .color(tokens.text),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8, 12]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.accent_soft)),
+                    border: Border {
+                        color: tokens.accent,
+                        width: 1.0,
+                        radius: border::Radius::from(8.0),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+
+        // Saved software profiles card
+        let mut profile_list = column![].spacing(6);
+        if self.profiles.is_empty() {
+            profile_list =
+                profile_list.push(text(self.t("label.none")).size(12).color(tokens.text_muted));
+        }
+        for (i, profile) in self.profiles.iter().enumerate() {
+            if i > 0 {
+                profile_list = profile_list.push(divider(tokens));
+            }
+            let is_active = self.state.active_profile.as_deref() == Some(profile.id.as_str());
+            let summary = profile
+                .mouse
+                .as_ref()
+                .map(|m| format!("{} DPI · {} Hz", m.cpi_x, m.polling_rate))
+                .unwrap_or_else(|| profile.model_id.clone());
+
+            let mut row_items = row![
+                text(profile.name.clone()).size(12).color(tokens.text),
+                text(summary)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(tokens.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if is_active {
+                row_items = row_items.push(pill_badge(
+                    self.t("label.active"),
+                    tokens.accent_soft,
+                    tokens.accent,
+                    false,
+                ));
+            }
+            row_items = row_items
+                .push(hspace())
+                .push(with_tooltip(
+                    tokens,
+                    neutral_button(
+                        tokens,
+                        self.t("label.apply"),
+                        11,
+                        [4, 9],
+                        Some(Message::ApplyProfile(profile.id.clone())),
+                    ),
+                    self.t("tip.profile_apply"),
+                ))
+                .push(with_tooltip(
+                    tokens,
+                    neutral_button(
+                        tokens,
+                        self.t("label.update"),
+                        11,
+                        [4, 9],
+                        Some(Message::UpdateProfile(profile.id.clone())),
+                    ),
+                    self.t("tip.profile_update"),
+                ))
+                .push(neutral_button(
+                    tokens,
+                    self.t("label.delete"),
+                    11,
+                    [4, 9],
+                    Some(Message::DeleteProfile(profile.id.clone())),
+                ));
+            profile_list = profile_list.push(row_items.padding(Padding::from([2, 0])));
+        }
+
+        let save_row = row![
+            text_input(self.t("label.name"), &self.profile_name)
+                .on_input(Message::ProfileName)
+                .size(12),
+            accent_button(
+                tokens,
+                self.t("label.save_current"),
+                12,
+                [6, 12],
+                Message::SaveProfile,
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
+        root = root.push(card(
+            tokens,
+            self.t("label.profiles"),
+            column![profile_list, divider(tokens), save_row].spacing(10),
+        ));
+
+        // Titan Control style Monitored applications card
+        root = root.push(self.monitored_apps_card(tokens));
+
+        // Onboard & device maintenance card
         let maintenance = row![
-            button(text(self.t("label.save_onboard")).size(12))
-                .on_press(Message::SaveOnboard)
-                .padding(Padding::from([6, 12])),
-            button(text(self.t("label.restore")).size(12))
-                .on_press(Message::Restore)
-                .padding(Padding::from([6, 12])),
-            button(text(self.t("label.reboot")).size(12))
-                .on_press(Message::Reboot)
-                .padding(Padding::from([6, 12])),
+            with_tooltip(
+                tokens,
+                neutral_button(
+                    tokens,
+                    self.t("label.save_onboard"),
+                    12,
+                    [6, 12],
+                    Some(Message::SaveOnboard),
+                ),
+                self.t("tip.save_onboard"),
+            ),
+            with_tooltip(
+                tokens,
+                neutral_button(
+                    tokens,
+                    self.t("label.restore"),
+                    12,
+                    [6, 12],
+                    Some(Message::Restore),
+                ),
+                self.t("tip.restore"),
+            ),
+            with_tooltip(
+                tokens,
+                neutral_button(
+                    tokens,
+                    self.t("label.reboot"),
+                    12,
+                    [6, 12],
+                    Some(Message::Reboot),
+                ),
+                self.t("tip.reboot"),
+            ),
+        ]
+        .spacing(8);
+        root = root.push(card(tokens, self.t("label.onboard"), maintenance));
+
+        scrollable(root).height(Length::Fill).into()
+    }
+
+    fn monitored_apps_card(&self, tokens: Tokens) -> Element<'_, Message> {
+        let default_options = self.profile_options(true);
+        let default_selected = default_options
+            .iter()
+            .find(|opt| opt.id == self.config.auto_profiles_default)
+            .cloned();
+
+        let locate_row = with_tooltip(
+            tokens,
+            row![
+                text(self.t("label.locate_apps"))
+                    .size(12)
+                    .color(tokens.text),
+                hspace(),
+                neutral_button(
+                    tokens,
+                    self.t("label.browse"),
+                    11,
+                    [5, 14],
+                    Some(Message::LocateAppsBrowse),
+                ),
+            ]
+            .align_y(Alignment::Center),
+            self.t("tip.locate_apps"),
+        );
+
+        let browse_exe_row = with_tooltip(
+            tokens,
+            row![
+                text(self.t("label.add_exe")).size(12).color(tokens.text),
+                hspace(),
+                neutral_button(
+                    tokens,
+                    self.t("label.browse"),
+                    11,
+                    [5, 14],
+                    Some(Message::BrowseExeFile),
+                ),
+            ]
+            .align_y(Alignment::Center),
+            self.t("tip.add_exe"),
+        );
+
+        let mut content = column![
+            toggle_row(
+                tokens,
+                self.t("label.auto_profiles"),
+                self.config.auto_profiles_enabled,
+                Message::AutoProfiles(!self.config.auto_profiles_enabled),
+            ),
+            row![
+                text(self.t("label.default_profile"))
+                    .size(12)
+                    .color(tokens.text_muted),
+                hspace(),
+                pick_list(default_options, default_selected, Message::DefaultProfile)
+                    .text_size(11)
+                    .width(Length::Fixed(180.0)),
+            ]
+            .align_y(Alignment::Center),
+            divider(tokens),
+            locate_row,
+            divider(tokens),
+            browse_exe_row,
         ]
         .spacing(8);
 
-        column![
-            card(self.t("label.profiles"), list),
-            card(self.t("label.save_current"), save),
-            card(self.t("label.save_onboard"), maintenance),
+        if self.show_app_picker {
+            content = content.push(self.app_picker_panel(tokens));
+        }
+
+        content = content.push(divider(tokens));
+
+        let profile_choices = self.profile_options(false);
+        let trigger_choices = vec![
+            TriggerOption(TriggerMode::WhileProcessRunning),
+            TriggerOption(TriggerMode::FocusBased),
+        ];
+
+        let mut rules_col = column![].spacing(6);
+        if self.config.rules.is_empty() {
+            rules_col = rules_col.push(
+                text(self.t("label.no_rules"))
+                    .size(12)
+                    .color(tokens.text_muted),
+            );
+        }
+        let rule_count = self.config.rules.len();
+        for (idx, rule) in self.config.rules.iter().enumerate() {
+            if idx > 0 {
+                rules_col = rules_col.push(divider(tokens));
+            }
+            let rule_id_toggle = rule.id.clone();
+            let rule_id_profile = rule.id.clone();
+            let rule_id_trigger = rule.id.clone();
+            let rule_id_delete = rule.id.clone();
+
+            let bound_profile_id = rule.profiles.first().map(|rp| rp.profile_id.clone());
+            let selected_profile = profile_choices
+                .iter()
+                .find(|opt| opt.id == bound_profile_id)
+                .cloned();
+
+            rules_col = rules_col.push(
+                row![
+                    pill_toggle(tokens, rule.enabled, Message::ToggleRule(rule_id_toggle)),
+                    column![
+                        text(rule.name.clone()).size(12).color(tokens.text),
+                        text(rule.app.exe.clone())
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.text_muted),
+                    ]
+                    .width(Length::Fill),
+                    pick_list(profile_choices.clone(), selected_profile, move |opt| {
+                        Message::SetRuleProfile(rule_id_profile.clone(), opt)
+                    },)
+                    .text_size(11)
+                    .width(Length::Fixed(115.0)),
+                    with_tooltip(
+                        tokens,
+                        pick_list(
+                            trigger_choices.clone(),
+                            Some(TriggerOption(rule.trigger)),
+                            move |opt| Message::SetRuleTrigger(rule_id_trigger.clone(), opt),
+                        )
+                        .text_size(11)
+                        .width(Length::Fixed(105.0)),
+                        self.t("tip.trigger"),
+                    ),
+                    neutral_button(
+                        tokens,
+                        "↑",
+                        11,
+                        [3, 6],
+                        (idx > 0).then_some(Message::MoveRuleUp(idx)),
+                    ),
+                    neutral_button(
+                        tokens,
+                        "↓",
+                        11,
+                        [3, 6],
+                        (idx + 1 < rule_count).then_some(Message::MoveRuleDown(idx)),
+                    ),
+                    neutral_button(
+                        tokens,
+                        "×",
+                        11,
+                        [3, 7],
+                        Some(Message::DeleteRule(rule_id_delete)),
+                    ),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            );
+        }
+        content = content.push(rules_col);
+
+        // Compact manual entry fallback
+        let manual_row = row![
+            text_input(self.t("label.rule_exe"), &self.rule_exe)
+                .on_input(Message::RuleExe)
+                .size(11)
+                .width(Length::Fill),
+            text_input(self.t("label.rule_name"), &self.rule_name)
+                .on_input(Message::RuleName)
+                .size(11)
+                .width(Length::Fixed(120.0)),
+            pick_list(
+                trigger_choices,
+                Some(TriggerOption(self.rule_trigger)),
+                Message::RuleTrigger,
+            )
+            .text_size(11),
+            neutral_button(
+                tokens,
+                self.t("label.add_rule"),
+                11,
+                [5, 10],
+                Some(Message::AddManualRule),
+            ),
         ]
-        .spacing(12)
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        content = content.push(divider(tokens)).push(manual_row);
+        card(tokens, self.t("label.monitored_apps"), content)
+    }
+
+    fn app_picker_panel(&self, tokens: Tokens) -> Element<'_, Message> {
+        let needle = self.app_search.trim().to_ascii_lowercase();
+        let matches: Vec<&DiscoveredApp> = self
+            .discovered_apps
+            .iter()
+            .filter(|app| {
+                needle.is_empty()
+                    || app.name.to_ascii_lowercase().contains(&needle)
+                    || app.process.to_ascii_lowercase().contains(&needle)
+            })
+            .take(40)
+            .collect();
+
+        let mut list = column![].spacing(4);
+        if matches.is_empty() {
+            list = list.push(
+                text(self.t("label.no_apps_found"))
+                    .size(11)
+                    .color(tokens.text_muted),
+            );
+        }
+        for app_entry in matches {
+            let entry_clone = app_entry.clone();
+            list = list.push(
+                button(
+                    row![
+                        text(app_entry.name.clone()).size(12).color(tokens.text),
+                        text(app_entry.process.clone())
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.text_muted),
+                        hspace(),
+                        pill_badge(
+                            app_entry.source,
+                            tokens.control_bg,
+                            tokens.text_muted,
+                            false,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::PickDiscoveredApp(entry_clone))
+                .width(Length::Fill)
+                .padding(Padding::from([5, 8]))
+                .style(move |_, status| button::Style {
+                    background: Some(Background::Color(
+                        if matches!(status, button::Status::Hovered) {
+                            tokens.control_hover
+                        } else {
+                            tokens.card_bg
+                        },
+                    )),
+                    border: Border {
+                        color: tokens.border,
+                        width: 1.0,
+                        radius: border::Radius::from(6.0),
+                    },
+                    ..button::Style::default()
+                }),
+            );
+        }
+
+        container(
+            column![
+                row![
+                    text_input(self.t("label.search_apps"), &self.app_search)
+                        .on_input(Message::AppSearch)
+                        .size(12)
+                        .width(Length::Fill),
+                    neutral_button(
+                        tokens,
+                        self.t("label.close"),
+                        11,
+                        [5, 10],
+                        Some(Message::LocateAppsClose),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                scrollable(list).height(Length::Fixed(160.0)),
+            ]
+            .spacing(8),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.window_bg)),
+            border: Border {
+                color: tokens.accent,
+                width: 1.0,
+                radius: border::Radius::from(8.0),
+            },
+            ..container::Style::default()
+        })
         .into()
     }
 
-    fn settings(&self) -> Element<'_, Message> {
-        let theme_picker = card(
-            self.t("label.theme"),
-            pick_list(
-                vec![
-                    ThemeOption(ThemeChoice::System),
-                    ThemeOption(ThemeChoice::Light),
-                    ThemeOption(ThemeChoice::Dark),
-                ],
-                Some(ThemeOption(self.theme_choice)),
-                Message::Theme,
-            ),
-        );
+    fn settings(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut swatches = row![].spacing(8).align_y(Alignment::Center);
+        for (_name, rgb) in ACCENT_PRESETS {
+            let color = Color::from_rgb8(rgb.r, rgb.g, rgb.b);
+            let selected = self.config.accent == rgb;
+            swatches = swatches.push(
+                button(
+                    container(text(""))
+                        .width(Length::Fixed(20.0))
+                        .height(Length::Fixed(20.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(color)),
+                            border: Border {
+                                color: if selected { tokens.text } else { tokens.border },
+                                width: if selected { 2.0 } else { 1.0 },
+                                radius: border::Radius::from(10.0),
+                            },
+                            ..container::Style::default()
+                        }),
+                )
+                .on_press(Message::AccentPreset(rgb))
+                .padding(0)
+                .style(|_, _| button::Style {
+                    background: None,
+                    ..button::Style::default()
+                }),
+            );
+        }
 
-        let language = card(
-            self.t("label.language"),
-            pick_list(
-                vec![
-                    LangOption(Language::System),
-                    LangOption(Language::En),
-                    LangOption(Language::Ru),
-                ],
-                Some(LangOption(self.config.language)),
-                Message::Language,
-            ),
+        let appearance = card(
+            tokens,
+            self.t("label.theme"),
+            column![
+                row![
+                    text(self.t("label.theme")).size(12).color(tokens.text),
+                    hspace(),
+                    pick_list(
+                        vec![
+                            ThemeOption(ThemeChoice::System),
+                            ThemeOption(ThemeChoice::Light),
+                            ThemeOption(ThemeChoice::Dark),
+                        ],
+                        Some(ThemeOption(self.theme_choice)),
+                        Message::Theme,
+                    )
+                    .text_size(12)
+                    .width(Length::Fixed(160.0)),
+                ]
+                .align_y(Alignment::Center),
+                divider(tokens),
+                row![
+                    text(self.t("label.accent")).size(12).color(tokens.text),
+                    hspace(),
+                    swatches,
+                ]
+                .align_y(Alignment::Center),
+                divider(tokens),
+                row![
+                    text(self.t("label.language")).size(12).color(tokens.text),
+                    hspace(),
+                    pick_list(
+                        vec![
+                            LangOption(Language::System),
+                            LangOption(Language::En),
+                            LangOption(Language::Ru),
+                        ],
+                        Some(LangOption(self.config.language)),
+                        Message::Language,
+                    )
+                    .text_size(12)
+                    .width(Length::Fixed(160.0)),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
         );
 
         let behaviour = card(
+            tokens,
             self.t("label.settings"),
             column![
-                toggle_row(
-                    self.t("label.autostart"),
-                    self.config.launch_at_startup,
-                    Message::Autostart(!self.config.launch_at_startup)
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.autostart"),
+                        self.config.launch_at_startup,
+                        Message::Autostart(!self.config.launch_at_startup),
+                    ),
+                    self.t("tip.autostart"),
                 ),
-                toggle_row(
-                    self.t("label.start_minimized"),
-                    self.config.start_minimized,
-                    Message::StartMinimized(!self.config.start_minimized)
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.start_minimized"),
+                        self.config.start_minimized,
+                        Message::StartMinimized(!self.config.start_minimized),
+                    ),
+                    self.t("tip.start_minimized"),
                 ),
-                toggle_row(
-                    self.t("label.notifications"),
-                    self.config.notifications,
-                    Message::Notifications(!self.config.notifications)
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.notifications"),
+                        self.config.notifications,
+                        Message::Notifications(!self.config.notifications),
+                    ),
+                    self.t("tip.notifications"),
                 ),
-                toggle_row(
-                    self.t("label.pause"),
-                    self.config.auto_profiles_paused,
-                    Message::Pause(!self.config.auto_profiles_paused)
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.pause"),
+                        self.config.auto_profiles_paused,
+                        Message::Pause(!self.config.auto_profiles_paused),
+                    ),
+                    self.t("tip.pause"),
+                ),
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    toggle_row(
+                        tokens,
+                        self.t("label.show_debug"),
+                        self.config.debug_tab,
+                        Message::ShowDebug(!self.config.debug_tab),
+                    ),
+                    self.t("tip.show_debug"),
                 ),
             ]
-            .spacing(10),
+            .spacing(6),
         );
 
-        column![theme_picker, language, behaviour, self.auto_profiles_card()]
-            .spacing(12)
+        scrollable(column![appearance, behaviour].spacing(10))
+            .height(Length::Fill)
             .into()
     }
 
-    fn profile_options(&self, include_none: bool) -> Vec<ProfileOption> {
+    fn debug_tab(&self, tokens: Tokens) -> Element<'_, Message> {
+        let header = row![
+            text(self.t("debug.title"))
+                .size(12)
+                .color(tokens.text_muted),
+            hspace(),
+            neutral_button(
+                tokens,
+                self.t("label.refresh"),
+                11,
+                [4, 10],
+                Some(Message::PollDebug),
+            ),
+            neutral_button(
+                tokens,
+                if self.copied_notice {
+                    self.t("debug.copied")
+                } else {
+                    self.t("debug.copy")
+                },
+                11,
+                [4, 10],
+                Some(Message::CopyDebug),
+            ),
+            neutral_button(
+                tokens,
+                self.t("debug.clear"),
+                11,
+                [4, 10],
+                Some(Message::ClearDebug),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into();
+
+        let mut list = column![].spacing(4);
+        if self.packets.is_empty() {
+            list = list.push(
+                text(self.t("debug.empty"))
+                    .size(12)
+                    .color(tokens.text_muted),
+            );
+        }
+        for entry in self.packets.iter().rev() {
+            let (dir_label, dir_bg, dir_fg) = match entry.direction {
+                PacketDirection::Tx => ("TX", tokens.accent_soft, tokens.accent),
+                PacketDirection::Rx => (
+                    "RX",
+                    Color {
+                        a: 0.16,
+                        ..tokens.success
+                    },
+                    tokens.success,
+                ),
+            };
+            list = list.push(
+                container(
+                    column![
+                        row![
+                            pill_badge(dir_label, dir_bg, dir_fg, true),
+                            text(entry.summary.clone()).size(11).color(tokens.text),
+                            hspace(),
+                            text(entry.device.clone()).size(10).color(tokens.text_muted),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(entry.hex.clone())
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.text_muted),
+                    ]
+                    .spacing(3),
+                )
+                .padding(Padding::from([5, 8]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.window_bg)),
+                    border: Border {
+                        color: tokens.border,
+                        width: 1.0,
+                        radius: border::Radius::from(6.0),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+
+        style::card_with(tokens, 12, header, scrollable(list).height(Length::Fill))
+    }
+
+    fn profile_options(&self, include_previous: bool) -> Vec<ProfileOption> {
         let mut options = Vec::new();
-        if include_none {
+        if include_previous {
             options.push(ProfileOption {
                 id: None,
-                label: self.t("label.none").to_owned(),
+                label: self.t("label.previous_profile").to_owned(),
             });
         }
         for profile in &self.profiles {
@@ -905,284 +2440,123 @@ impl App {
         options
     }
 
-    fn auto_profiles_card(&self) -> Element<'_, Message> {
-        let default_options = self.profile_options(true);
-        let default_selected = default_options
-            .iter()
-            .find(|option| option.id == self.config.auto_profiles_default)
-            .cloned();
-
-        let mut rules = column![].spacing(8);
-        if self.config.rules.is_empty() {
-            rules = rules.push(text(self.t("label.no_rules")).size(12));
-        }
-        for rule in &self.config.rules {
-            let delete_id = rule.id.clone();
-            let toggle_id = rule.id.clone();
-            rules = rules.push(
-                row![
-                    text(rule.name.clone()).size(13),
-                    text(rule.app.exe.clone()).size(11),
-                    hspace(),
-                    button(text(if rule.enabled { "On" } else { "Off" }).size(11))
-                        .on_press(Message::ToggleRule(toggle_id))
-                        .padding(Padding::from([4, 10])),
-                    button(text(self.t("label.delete")).size(11))
-                        .on_press(Message::DeleteRule(delete_id))
-                        .padding(Padding::from([4, 10])),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        let rule_options = self.profile_options(false);
-        let rule_selected = rule_options
-            .iter()
-            .find(|option| option.id == self.rule_profile)
-            .cloned();
-
-        let form = column![
-            text_input(self.t("label.rule_name"), &self.rule_name).on_input(Message::RuleName),
-            text_input(self.t("label.rule_exe"), &self.rule_exe).on_input(Message::RuleExe),
-            row![
-                pick_list(
-                    vec![
-                        TriggerOption(TriggerMode::WhileProcessRunning),
-                        TriggerOption(TriggerMode::FocusBased),
-                    ],
-                    Some(TriggerOption(self.rule_trigger)),
-                    Message::RuleTrigger,
-                ),
-                pick_list(rule_options, rule_selected, Message::RuleProfile),
-                button(text(self.t("label.add_rule")).size(12))
-                    .on_press(Message::AddRule)
-                    .padding(Padding::from([6, 12])),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(8);
-
-        card(
-            self.t("label.auto_profiles"),
-            column![
-                toggle_row(
-                    self.t("label.auto_profiles"),
-                    self.config.auto_profiles_enabled,
-                    Message::AutoProfiles(!self.config.auto_profiles_enabled)
-                ),
-                text(self.t("label.default_profile")).size(12),
-                pick_list(default_options, default_selected, Message::DefaultProfile),
-                text(self.t("label.rules")).size(12),
-                rules,
-                form,
-            ]
-            .spacing(10),
-        )
-    }
-
-    fn debug_tab(&self) -> Element<'_, Message> {
-        let mut log = column![].spacing(4);
-        if self.debug.is_empty() {
-            log = log.push(text(self.t("debug.empty")).size(12));
-        }
-        for line in &self.debug {
-            log = log.push(text(line.clone()).size(11));
-        }
-        card(self.t("debug.title"), log)
-    }
-
     fn view(&self) -> Element<'_, Message> {
+        let tokens = self.tokens();
         let content: Element<'_, Message> = match self.tab {
-            Tab::Performance => self.performance(),
-            Tab::Buttons => self.buttons_tab(),
-            Tab::Lighting => self.lighting(),
-            Tab::Profiles => self.profiles(),
-            Tab::Settings => self.settings(),
-            Tab::Debug => self.debug_tab(),
+            Tab::Performance => self.performance(tokens),
+            Tab::Buttons => self.buttons_tab(tokens),
+            Tab::Lighting => self.lighting(tokens),
+            Tab::Profiles => self.profiles(tokens),
+            Tab::Settings => self.settings(tokens),
+            Tab::Debug => self.debug_tab(tokens),
         };
 
-        // The right-hand label is derived from the daemon state, never assumed:
-        // it used to say "Connected" while the left-hand message said the
-        // daemon was not running.
-        let connection = if self.mock {
-            self.t("status.mock").to_owned()
-        } else if !self.state.running {
-            self.t("status.disconnected").to_owned()
-        } else if self.state.devices.is_empty() {
-            self.t("device.none").to_owned()
+        let main_col = if self.status.is_empty() {
+            column![content]
         } else {
-            format!(
-                "{} · {}",
-                self.t("status.connected"),
-                self.state.devices.len()
-            )
+            let banner = container(text(self.status.clone()).size(11).color(tokens.danger))
+                .padding(Padding::from([6, 10]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: 0.14,
+                        ..tokens.danger
+                    })),
+                    border: Border {
+                        color: tokens.danger,
+                        width: 1.0,
+                        radius: border::Radius::from(7.0),
+                    },
+                    ..container::Style::default()
+                });
+            column![banner, content].spacing(8)
         };
 
-        let device = self.state.devices.get(self.selected);
-        let battery = device
-            .and_then(|device| device.battery_percent)
-            .map(|percent| format!("{percent}%"))
-            .unwrap_or_else(|| "—".to_owned());
-        let firmware = device
-            .and_then(|device| device.firmware.clone())
-            .unwrap_or_else(|| "—".to_owned());
-        let info = if self.status.is_empty() {
-            format!("{battery} · FW {firmware}")
-        } else {
-            self.status.clone()
-        };
+        let main_pane = container(main_col)
+            .padding(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(tokens.window_bg)),
+                ..container::Style::default()
+            });
 
-        let picker: Element<'_, Message> = if self.state.devices.len() > 1 {
-            let options: Vec<DeviceOption> = self
-                .state
-                .devices
-                .iter()
-                .enumerate()
-                .map(|(index, device)| DeviceOption {
-                    index,
-                    label: device.model_name.clone(),
-                })
-                .collect();
-            let selected = options.get(self.selected).cloned();
-            pick_list(options, selected, |option: DeviceOption| {
-                Message::Device(option.index)
-            })
-            .text_size(11)
+        row![self.sidebar(tokens), main_pane]
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
-        } else {
-            hspace()
-        };
-
-        let footer = row![
-            picker,
-            text(info).size(11),
-            hspace(),
-            text(connection).size(11),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        column![
-            self.header(),
-            scrollable(content).width(Length::Fill).height(Length::Fill),
-            footer,
-        ]
-        .spacing(10)
-        .padding(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 }
 
-fn card<'a>(title: &'a str, body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(column![text(title).size(13), body.into()].spacing(10))
-        .padding(14)
-        .width(Length::Fill)
-        .style(card_style)
-        .into()
-}
-
-fn toggle_row<'a>(label: &'a str, is_on: bool, message: Message) -> Element<'a, Message> {
-    row![text(label).size(12), hspace(), pill_toggle(is_on, message),]
-        .align_y(Alignment::Center)
-        .into()
-}
-
-fn pill_toggle<'a>(is_on: bool, message: Message) -> Element<'a, Message> {
-    let knob = container(text(""))
-        .width(Length::Fixed(16.0))
-        .height(Length::Fixed(16.0))
-        .style(knob_style);
-    let content: Element<'a, Message> = if is_on {
-        row![hspace(), knob].into()
-    } else {
-        row![knob, hspace()].into()
-    };
-    button(
-        container(content)
-            .width(Length::Fixed(40.0))
-            .height(Length::Fixed(22.0))
-            .padding(3)
-            .style(move |theme| track_style(theme, is_on)),
-    )
-    .on_press(message)
-    .padding(0)
-    .style(|_theme, _status| button::Style {
-        background: None,
-        ..button::Style::default()
-    })
+fn labeled_slider<'a, M>(
+    tokens: Tokens,
+    label: &'a str,
+    value_text: String,
+    range: std::ops::RangeInclusive<u8>,
+    value: u8,
+    on_change: impl Fn(u8) -> M + 'a,
+) -> Element<'a, M>
+where
+    M: Clone + 'a,
+{
+    column![
+        row![
+            text(label).size(12).color(tokens.text),
+            hspace(),
+            text(value_text)
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(tokens.text_muted),
+        ]
+        .align_y(Alignment::Center),
+        themed_slider(tokens, range, value, on_change),
+    ]
+    .spacing(3)
     .into()
 }
 
-fn card_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
-    container::Style {
-        background: Some(Background::Color(palette.background.weak.color)),
-        border: Border {
-            color: palette.background.strong.color,
-            width: 1.0,
-            radius: border::Radius::from(12.0),
-        },
-        ..container::Style::default()
-    }
+fn tick_100ms_stream() -> impl iced::futures::Stream<Item = Message> {
+    interval_stream(Duration::from_millis(100), Message::Tick)
 }
 
-fn knob_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::WHITE)),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: border::Radius::from(8.0),
-        },
-        ..container::Style::default()
-    }
+fn debug_1000ms_stream() -> impl iced::futures::Stream<Item = Message> {
+    interval_stream(Duration::from_millis(1000), Message::PollDebug)
 }
 
-fn track_style(theme: &Theme, is_on: bool) -> container::Style {
-    let palette = theme.extended_palette();
-    let color = if is_on {
-        palette.primary.strong.color
-    } else {
-        palette.background.strong.color
-    };
-    container::Style {
-        background: Some(Background::Color(color)),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: border::Radius::from(11.0),
+fn interval_stream(
+    period: Duration,
+    message: Message,
+) -> impl iced::futures::Stream<Item = Message> {
+    stream::channel(
+        4,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            loop {
+                std::thread::sleep(period);
+                if output.send(message.clone()).await.is_err() {
+                    break;
+                }
+            }
         },
-        ..container::Style::default()
-    }
+    )
 }
 
-fn tab_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
-    let palette = theme.extended_palette();
-    let background = if selected {
-        Some(Background::Color(palette.primary.strong.color))
-    } else if matches!(status, button::Status::Hovered) {
-        Some(Background::Color(palette.background.strong.color))
-    } else {
-        None
-    };
-    button::Style {
-        background,
-        text_color: if selected {
-            palette.primary.strong.text
-        } else {
-            palette.background.base.text
-        },
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: border::Radius::from(10.0),
-        },
-        ..button::Style::default()
+fn short_model_name(name: &str) -> String {
+    let stripped = name.strip_prefix("RAWM ").unwrap_or(name);
+    stripped
+        .strip_suffix(" (2.4G)")
+        .unwrap_or(stripped)
+        .to_owned()
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<Rgb> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
     }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Rgb::new(r, g, b))
 }
 
 /// Runs the settings window.
@@ -1191,10 +2565,17 @@ fn tab_style(theme: &Theme, status: button::Status, selected: bool) -> button::S
 ///
 /// Returns [`crate::Error::Ui`] when the windowing backend fails.
 pub fn run(mock: bool, debug: bool) -> crate::Result<()> {
+    let icon = rawm_platform::app_icon_rgba()
+        .and_then(|(rgba, w, h)| iced::window::icon::from_rgba(rgba, w, h).ok());
     iced::application(move || App::new(mock, debug), App::update, App::view)
         .title("OpenRawmHub")
         .theme(App::theme)
-        .window_size((900.0, 640.0))
+        .subscription(App::subscription)
+        .window(iced::window::Settings {
+            size: iced::Size::new(820.0, 560.0),
+            icon,
+            ..iced::window::Settings::default()
+        })
         .centered()
         .run()
         .map_err(|error| crate::Error::Ui(error.to_string()))

@@ -83,12 +83,14 @@ mod platform {
     use std::sync::mpsc::Sender;
     use std::sync::{Mutex, OnceLock};
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use rawm_profiles::AppIdentity;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        QueryFullProcessImageNameW, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
+        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, RegisterWaitForSingleObject,
+        WT_EXECUTEONLYONCE,
     };
     use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -201,13 +203,37 @@ mod platform {
     }
 
     fn track_process(pid: u32, identity: AppIdentity, sender: &Sender<WatchEvent>) {
-        // SAFETY: the process handle is closed by the wait callback.
+        // SAFETY: the process handle is closed by the wait callback or the
+        // elevated-process fallback thread.
         unsafe {
             let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if process.is_null() {
-                // Elevated or anti-cheat process: the daemon falls back to the
-                // engine's own state and simply does not observe the exit.
-                log::debug!("cannot wait on pid {pid}; exit will not be observed");
+                // Elevated or anti-cheat processes often return `ERROR_ACCESS_DENIED`
+                // for `SYNCHRONIZE`; fall back to `PROCESS_QUERY_LIMITED_INFORMATION`
+                // + `GetExitCodeProcess` only while this PID is tracked.
+                let query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if query.is_null() {
+                    log::debug!("cannot wait on pid {pid}; exit will not be observed");
+                    return;
+                }
+                let tx = sender.clone();
+                let raw_handle = query as usize;
+                let _ = std::thread::Builder::new()
+                    .name(format!("rawm-uac-{pid}"))
+                    .spawn(move || {
+                        const STILL_ACTIVE: u32 = 259;
+                        let handle = raw_handle as HANDLE;
+                        loop {
+                            std::thread::sleep(Duration::from_secs(1));
+                            let mut code = 0u32;
+                            let ok = GetExitCodeProcess(handle, &raw mut code);
+                            if ok == 0 || code != STILL_ACTIVE {
+                                break;
+                            }
+                        }
+                        CloseHandle(handle);
+                        let _ = tx.send(WatchEvent::ProcessExited(identity));
+                    });
                 return;
             }
             let context = Box::new(ExitContext {

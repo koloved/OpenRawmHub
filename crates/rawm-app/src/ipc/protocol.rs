@@ -1,8 +1,35 @@
 //! The JSON-lines protocol spoken between the UI and the daemon.
 
-use rawm_profiles::{AppConfig, Profile};
+use rawm_profiles::{AppConfig, Lighting, Profile};
+use rawm_protocol::buttons::MouseKeyMap;
 use rawm_protocol::device::{DeviceKind, Transport};
+use rawm_protocol::mouse::MouseParam;
 use serde::{Deserialize, Serialize};
+
+/// Direction of a logged HID report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketDirection {
+    /// Outbound host-to-device packet.
+    Tx,
+    /// Inbound device-to-host packet.
+    Rx,
+}
+
+/// One HID packet event displayed in the Debug tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketLogEntry {
+    /// Milliseconds since the Unix epoch.
+    pub unix_ms: u64,
+    /// Packet direction.
+    pub direction: PacketDirection,
+    /// Model or device identifier.
+    pub device: String,
+    /// Short human-readable summary.
+    pub summary: String,
+    /// Hex-encoded report payload.
+    pub hex: String,
+}
 
 /// A request sent by the UI (or the launcher) to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +41,8 @@ pub enum Request {
     OpenUi,
     /// Read the current daemon state.
     GetState,
+    /// Read the persisted application configuration.
+    GetConfig,
     /// List every stored profile.
     ListProfiles,
     /// Apply a stored profile to its device.
@@ -52,6 +81,38 @@ pub enum Request {
         /// Polling rate in Hz.
         rate: u16,
     },
+    /// Write the full mouse parameter block to device RAM.
+    SetMouseParam {
+        /// Device identifier.
+        device: String,
+        /// Updated mouse parameters.
+        param: Box<MouseParam>,
+    },
+    /// Set the wireless sleep timeout in seconds.
+    SetSleepTime {
+        /// Device identifier.
+        device: String,
+        /// Sleep timer in seconds.
+        seconds: u16,
+    },
+    /// Update mouse lighting mode and brightness.
+    SetLighting {
+        /// Device identifier.
+        device: String,
+        /// Lighting configuration.
+        lighting: Lighting,
+    },
+    /// Update button remappings in device RAM.
+    SetButtons {
+        /// Device identifier.
+        device: String,
+        /// Button assignments.
+        buttons: MouseKeyMap,
+    },
+    /// Read the recent HID packet log.
+    GetDebugLog,
+    /// Clear the daemon's HID packet log buffer.
+    ClearDebugLog,
     /// Persist the current RAM configuration to onboard flash.
     SaveToOnboard {
         /// Device identifier.
@@ -88,6 +149,8 @@ pub enum Response {
     Profiles(Vec<Profile>),
     /// The current configuration.
     Config(Box<AppConfig>),
+    /// Recent HID packets.
+    DebugLog(Vec<PacketLogEntry>),
 }
 
 /// A snapshot of one connected device.
@@ -121,6 +184,25 @@ pub struct DeviceSnapshot {
     pub onboard_index: u8,
     /// Whether the device is currently reachable.
     pub connected: bool,
+    /// Full mouse parameter block.
+    #[serde(default)]
+    pub param: MouseParam,
+    /// Sleep timer in seconds.
+    #[serde(default = "default_sleep")]
+    pub sleep_time: u16,
+    /// Lighting configuration.
+    #[serde(default)]
+    pub lighting: Lighting,
+    /// Button remapping table.
+    #[serde(default)]
+    pub buttons: MouseKeyMap,
+    /// True when a debounced onboard flash save is pending.
+    #[serde(default)]
+    pub syncing: bool,
+}
+
+const fn default_sleep() -> u16 {
+    300
 }
 
 /// The daemon state reported to the UI.
@@ -130,8 +212,14 @@ pub struct DaemonState {
     pub devices: Vec<DeviceSnapshot>,
     /// Identifier of the rule currently in effect.
     pub active_rule: Option<String>,
+    /// Human-readable name of the active auto-profile rule.
+    #[serde(default)]
+    pub active_rule_name: Option<String>,
     /// Identifier of the profile currently applied.
     pub active_profile: Option<String>,
+    /// Human-readable name of the active profile.
+    #[serde(default)]
+    pub active_profile_name: Option<String>,
     /// Whether auto-profiles are paused.
     pub paused: bool,
     /// Whether the daemon is running against virtual devices.
@@ -145,7 +233,9 @@ impl Default for DaemonState {
         Self {
             devices: Vec::new(),
             active_rule: None,
+            active_rule_name: None,
             active_profile: None,
+            active_profile_name: None,
             paused: false,
             mock: false,
             running: true,
@@ -163,7 +253,10 @@ mod tests {
             Request::Ping,
             Request::OpenUi,
             Request::GetState,
+            Request::GetConfig,
             Request::ListProfiles,
+            Request::GetDebugLog,
+            Request::ClearDebugLog,
             Request::ApplyProfile {
                 id: "gaming".to_owned(),
             },
@@ -171,6 +264,10 @@ mod tests {
                 device: "dev".to_owned(),
                 dpi_x: 800,
                 dpi_y: 800,
+            },
+            Request::SetSleepTime {
+                device: "dev".to_owned(),
+                seconds: 300,
             },
             Request::Shutdown,
         ];

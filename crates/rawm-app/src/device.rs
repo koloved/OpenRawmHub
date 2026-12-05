@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use rawm_hid::{HidDevice, HidDeviceInfo, HidTransport};
+use rawm_profiles::Lighting;
 use rawm_protocol::buttons::MouseKeyMap;
 use rawm_protocol::cmd::{CfgId, Cmd};
 use rawm_protocol::device::DeviceModel;
@@ -14,7 +15,7 @@ use rawm_protocol::notify::{self, NotifyEvent};
 use rawm_protocol::report::{Inbound, parse_report};
 
 use crate::error::{Error, Result};
-use crate::ipc::DeviceSnapshot;
+use crate::ipc::{DeviceSnapshot, PacketDirection, PacketLogEntry};
 
 /// Delay before a manual edit is persisted to flash.
 pub const FLASH_DEBOUNCE: Duration = Duration::from_millis(1200);
@@ -36,6 +37,10 @@ pub struct DeviceSession {
     pub param: MouseParam,
     /// Cached button map.
     pub keys: MouseKeyMap,
+    /// Wireless sleep timer in seconds.
+    pub sleep_time: u16,
+    /// Cached lighting settings.
+    pub lighting: Lighting,
     /// The device information object.
     pub device_info: DeviceInfo,
     /// Firmware revision string.
@@ -54,6 +59,7 @@ pub struct DeviceSession {
     info_text: String,
     channel: Option<u8>,
     crc: bool,
+    packets: Vec<PacketLogEntry>,
 }
 
 impl DeviceSession {
@@ -72,6 +78,8 @@ impl DeviceSession {
             device,
             param: MouseParam::default(),
             keys: MouseKeyMap::default(),
+            sleep_time: 300,
+            lighting: Lighting::default(),
             device_info: DeviceInfo::default(),
             firmware: None,
             battery_percent: None,
@@ -83,6 +91,7 @@ impl DeviceSession {
             info_text: String::new(),
             channel: None,
             crc: false,
+            packets: Vec::new(),
         };
         session.refresh()?;
         Ok(session)
@@ -194,42 +203,21 @@ impl DeviceSession {
         self.charging = info.is_charging();
         self.crc = info.requires_crc();
         self.onboard_index = info.oci.and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
-        if let Some(cpi) = info.cpi {
-            self.param.cpi_x = u16::try_from(cpi).unwrap_or(self.param.cpi_x);
-            self.param.cpi_y = self.param.cpi_x;
-        }
-        if let Some(polling) = info.polling {
-            self.param.polling_rate = u16::try_from(polling).unwrap_or(self.param.polling_rate);
-        }
-        if let Some(lod) = info.lod {
-            self.param.lod = u8::try_from(lod).unwrap_or(self.param.lod);
-        }
-        if let Some(ms) = info.ms {
-            self.param.motion_sync = ms != 0;
-        }
-        if let Some(rctrl) = info.rctrl {
-            self.param.ripple_control = rctrl != 0;
-        }
-        if let Some(snapping) = info.as_ {
-            self.param.angle_snapping = snapping != 0;
-        }
-        if let Some(pm) = info.pm {
-            self.param.power_mode = u8::try_from(pm).unwrap_or(self.param.power_mode);
-        }
-        if let Some(at) = info.at {
-            self.param.angle_tuning = u8::try_from(at).unwrap_or(self.param.angle_tuning);
-        }
-        if info.cpi_levels.is_some() {
-            self.param.dpi_levels = info.dpi_stages();
-        }
+        let parsed = MouseParam::from_info(&info);
+        self.param = parsed;
+        self.lighting.apply_light_byte(self.param.light_byte);
         self.device_info = info;
     }
 
     fn handshake(&mut self) -> Result<()> {
         let frame = HsFrame::handshake();
+        self.record_packet(PacketDirection::Tx, "HS handshake (0xF5)", &frame.bytes);
         self.device.write_report(&frame.bytes)?;
         let mut buffer = [0u8; 64];
         let read = self.device.read_report(&mut buffer, 250)?;
+        if read > 0 {
+            self.record_packet(PacketDirection::Rx, "HS reply", &buffer[..read]);
+        }
         if read >= 4
             && let Ok(reply) = HsFrame::from_slice(&buffer[..read])
         {
@@ -244,8 +232,17 @@ impl DeviceSession {
         } else {
             frame.encode()?
         };
-        for report in chunk_reports(&body, self.channel, self.model.report_len) {
-            self.device.write_report(&report)?;
+        let summary = describe_frame(frame);
+        let reports = chunk_reports(&body, self.channel, self.model.report_len);
+        let total = reports.len();
+        for (idx, report) in reports.iter().enumerate() {
+            let label = if total > 1 {
+                format!("{summary} [{}/{}]", idx + 1, total)
+            } else {
+                summary.clone()
+            };
+            self.record_packet(PacketDirection::Tx, label, report);
+            self.device.write_report(report)?;
         }
         Ok(())
     }
@@ -256,7 +253,22 @@ impl DeviceSession {
         if read == 0 {
             return Ok(None);
         }
-        match parse_report(&buffer[..read]) {
+        let slice = &buffer[..read];
+        let parsed = parse_report(slice);
+        let inbound_label = match &parsed {
+            Inbound::Chunk { channel, data } => {
+                format!("Report ch={channel:?} ({} B)", data.len())
+            }
+            Inbound::Wired(data) => format!("Wired 0x52 ({} B)", data.len()),
+            Inbound::BufferSize => "BufferSize (0x40)".to_owned(),
+            Inbound::Unknown(bytes) => {
+                let head = bytes.first().copied().unwrap_or(0);
+                format!("Report 0x{head:02X}")
+            }
+        };
+        self.record_packet(PacketDirection::Rx, inbound_label, slice);
+
+        match parsed {
             Inbound::Chunk { data, .. } | Inbound::Wired(data) => {
                 self.reassembler.push(data);
                 let text = String::from_utf8_lossy(data);
@@ -271,6 +283,34 @@ impl DeviceSession {
             Inbound::BufferSize | Inbound::Unknown(_) => return Ok(None),
         }
         Ok(self.reassembler.next_frame())
+    }
+
+    fn record_packet(
+        &mut self,
+        direction: PacketDirection,
+        summary: impl Into<String>,
+        bytes: &[u8],
+    ) {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.packets.push(PacketLogEntry {
+            unix_ms,
+            direction,
+            device: self.model.name.to_owned(),
+            summary: summary.into(),
+            hex: format_hex(bytes),
+        });
+        if self.packets.len() > 250 {
+            let excess = self.packets.len() - 250;
+            self.packets.drain(..excess);
+        }
+    }
+
+    /// Drains recorded TX/RX packets since the last call.
+    pub fn take_packets(&mut self) -> Vec<PacketLogEntry> {
+        std::mem::take(&mut self.packets)
     }
 
     /// Writes mouse parameters to device RAM.
@@ -292,6 +332,35 @@ impl DeviceSession {
     pub fn write_keys(&mut self, keys: MouseKeyMap) -> Result<()> {
         self.send_frame(&Frame::config(CfgId::MouseKey, &keys.to_bytes()))?;
         self.keys = keys;
+        Ok(())
+    }
+
+    /// Writes the wireless sleep timer in seconds to device RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Hid`] when the write fails.
+    pub fn write_sleep_time(&mut self, seconds: u16) -> Result<()> {
+        self.send_frame(&Frame::config(CfgId::SleepTime, &seconds.to_le_bytes()))?;
+        self.sleep_time = seconds;
+        Ok(())
+    }
+
+    /// Writes lighting mode, colour, idle auto-off, and brightness to device RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Hid`] when the write fails.
+    pub fn write_lighting(&mut self, lighting: Lighting) -> Result<()> {
+        let light_byte = lighting.to_light_byte();
+        let mut next_param = self.param.clone();
+        next_param.light_byte = light_byte;
+        self.send_frame(&Frame::config(CfgId::MouseParam, &next_param.to_bytes()))?;
+        self.send_frame(&Frame::config(CfgId::Light, &[light_byte]))?;
+        let brightness_wire = ((u16::from(lighting.brightness.min(100)) * 255 + 50) / 100) as u8;
+        self.send_frame(&Frame::config(CfgId::Brightness, &[brightness_wire]))?;
+        self.param = next_param;
+        self.lighting = lighting;
         Ok(())
     }
 
@@ -405,6 +474,11 @@ impl DeviceSession {
             polling_rate: self.param.polling_rate,
             onboard_index: self.onboard_index,
             connected: true,
+            param: self.param.clone(),
+            sleep_time: self.sleep_time,
+            lighting: self.lighting,
+            buttons: self.keys,
+            syncing: self.flash_deadline.is_some(),
         }
     }
 
@@ -413,5 +487,29 @@ impl DeviceSession {
     #[must_use]
     pub fn raw_stream(&self) -> &str {
         &self.info_text
+    }
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let shown = bytes.len().min(64);
+    let mut out = bytes[..shown]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if bytes.len() > shown {
+        out.push_str(&format!(" … ({} B)", bytes.len()));
+    }
+    out
+}
+
+fn describe_frame(frame: &Frame) -> String {
+    let cfg = frame.payload.first().copied().and_then(CfgId::from_u8);
+    match (frame.cmd, cfg) {
+        (Cmd::Query, _) => "QUERY".to_owned(),
+        (Cmd::Ping, _) => "PING".to_owned(),
+        (Cmd::Config, Some(id)) => format!("CONFIG {id:?}"),
+        (Cmd::Action, Some(id)) => format!("ACTION {id:?}"),
+        (cmd, _) => format!("{cmd:?}"),
     }
 }

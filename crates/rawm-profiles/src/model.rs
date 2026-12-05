@@ -34,23 +34,94 @@ pub enum Language {
 /// Lighting configuration of a mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lighting {
-    /// Lighting mode identifier.
+    /// Lighting mode (`0` Off, `1` Customize, `2` Loop, `3` DPI levels).
     pub mode: u8,
-    /// Base colour.
+    /// Base colour (quantized to the 3-bit hardware RGB palette).
     pub color: Rgb,
     /// Brightness, `0..=100`.
     pub brightness: u8,
     /// Animation speed, `0..=100`.
     pub speed: u8,
+    /// Automatically turns lighting off when the mouse is idle (`0x20` bit).
+    #[serde(default)]
+    pub auto_off: bool,
 }
 
 impl Default for Lighting {
     fn default() -> Self {
         Self {
-            mode: 1,
+            mode: 2,
             color: Rgb::new(0x1E, 0x90, 0xFF),
             brightness: 80,
             speed: 50,
+            auto_off: true,
+        }
+    }
+}
+
+impl Lighting {
+    /// Converts `self.color` into the closest 3-bit hardware RGB mask (`R=4, G=2, B=1`).
+    #[must_use]
+    pub const fn color_bits(self) -> u8 {
+        let mut best_bits = 0u8;
+        let mut best_dist = u32::MAX;
+        let mut bits = 0u8;
+        while bits < 8 {
+            let swatch = Self::rgb_from_bits(bits);
+            let dr = self.color.r as i32 - swatch.r as i32;
+            let dg = self.color.g as i32 - swatch.g as i32;
+            let db = self.color.b as i32 - swatch.b as i32;
+            let dist = (dr * dr + dg * dg + db * db) as u32;
+            if dist < best_dist {
+                best_dist = dist;
+                best_bits = bits;
+            }
+            bits += 1;
+        }
+        best_bits
+    }
+
+    /// Maps a 3-bit hardware RGB mask (`0..=7`) to an [`Rgb`] swatch.
+    #[must_use]
+    pub const fn rgb_from_bits(bits: u8) -> Rgb {
+        match bits & 0x07 {
+            7 => Rgb::new(0xF5, 0xF7, 0xFA), // White
+            4 => Rgb::new(0xFF, 0x4D, 0x4F), // Red
+            2 => Rgb::new(0x34, 0xD3, 0x99), // Green
+            1 => Rgb::new(0x1E, 0x90, 0xFF), // Blue
+            6 => Rgb::new(0xFA, 0xCC, 0x15), // Yellow
+            5 => Rgb::new(0xD9, 0x46, 0xEF), // Magenta
+            3 => Rgb::new(0x22, 0xD3, 0xEE), // Cyan
+            _ => Rgb::new(0x1A, 0x1F, 0x24), // Off
+        }
+    }
+
+    /// Encodes mode, 3-bit colour, and idle auto-off into the wire `light_byte`.
+    #[must_use]
+    pub const fn to_light_byte(self) -> u8 {
+        let auto = if self.auto_off { 0x20 } else { 0 };
+        match self.mode {
+            0 => 0x00,
+            1 => 0x08 | self.color_bits() | auto,
+            3 => 0x18 | self.color_bits() | auto,
+            _ => 0x48 | self.color_bits() | auto,
+        }
+    }
+
+    /// Decodes a wire `light_byte` back into lighting mode, colour, and `auto_off`.
+    pub fn apply_light_byte(&mut self, byte: u8) {
+        self.auto_off = (byte & 0x20) != 0;
+        self.mode = if (byte & 0x40) != 0 {
+            2 // Loop
+        } else if (byte & 0x10) != 0 {
+            3 // DPI levels
+        } else if (byte & 0x08) != 0 {
+            1 // Customize
+        } else {
+            0 // Off
+        };
+        if (byte & 0x07) != 0 || self.mode == 1 {
+            self.color = Self::rgb_from_bits(byte & 0x07);
         }
     }
 }
@@ -92,6 +163,9 @@ pub struct Profile {
     /// Lighting, when the device supports it.
     #[serde(default)]
     pub lighting: Option<Lighting>,
+    /// Sleep time in seconds, when configured.
+    #[serde(default)]
+    pub sleep_time: Option<u16>,
     /// Keyboard settings, when the device is a keyboard.
     #[serde(default)]
     pub keyboard: Option<KeyboardSettings>,
@@ -120,6 +194,7 @@ impl Profile {
             mouse: None,
             buttons: None,
             lighting: None,
+            sleep_time: None,
             keyboard: None,
             created_unix: now,
             updated_unix: now,
@@ -290,6 +365,9 @@ pub struct AppConfig {
     /// Pause auto-profiles from the tray.
     #[serde(default)]
     pub auto_profiles_paused: bool,
+    /// Show the Debug packet-log tab in the sidebar.
+    #[serde(default)]
+    pub debug_tab: bool,
 }
 
 const fn default_accent() -> Rgb {
@@ -309,6 +387,7 @@ impl Default for AppConfig {
             start_minimized: false,
             notifications: true,
             auto_profiles_paused: false,
+            debug_tab: false,
         }
     }
 }
@@ -445,5 +524,32 @@ mod tests {
     fn rule_new_without_binding_has_no_profiles() {
         let rule = Rule::new("Empty", "app", TriggerMode::WhileProcessRunning, None);
         assert!(rule.profiles.is_empty());
+    }
+
+    #[test]
+    fn lighting_byte_round_trips() {
+        let loop_blue = Lighting {
+            mode: 2,
+            color: Lighting::rgb_from_bits(1),
+            brightness: 80,
+            speed: 50,
+            auto_off: true,
+        };
+        assert_eq!(loop_blue.to_light_byte(), 0x48 | 0x20 | 0x01);
+
+        let custom_red = Lighting {
+            mode: 1,
+            color: Lighting::rgb_from_bits(4),
+            brightness: 100,
+            speed: 50,
+            auto_off: false,
+        };
+        assert_eq!(custom_red.to_light_byte(), 0x08 | 0x04);
+
+        let mut decoded = Lighting::default();
+        decoded.apply_light_byte(custom_red.to_light_byte());
+        assert_eq!(decoded.mode, 1);
+        assert_eq!(decoded.color_bits(), 4);
+        assert!(!decoded.auto_off);
     }
 }
