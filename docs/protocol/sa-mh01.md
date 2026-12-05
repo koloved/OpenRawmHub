@@ -85,6 +85,31 @@ The receiver answers on the direct channel with its own object:
 `"esb_ch":255` means no paired device. When a mouse is paired, the host queries
 the dongle first and then the paired device on channel `0`.
 
+### Verified with a paired mouse
+
+After the mouse was switched to the dongle, `esb_ch` became `0` and the
+channel-0 query returned the **mouse's** object:
+
+```json
+{"r":"1.9.3","rc":22,"dn":"SA-MH01","pi":9004,"vi":6421,"battery":100,
+ "chr":0,"cpi":1600,"polling":125,"light":48,
+ "cpi_l":[400,800,1600,3200,0,0,0,0],"cpi_l_c":[0,0,0,0,0,0,0,0],"ob":0,
+ "addr":"00:00:0c:20:00:a2","esb_addr":"1f03e4c1...","msg":"","cn":7,"pm":0,
+ "esb_ch":0,"lod":0,"lod_c":0,"kd":[4,4,4,4,4,4,4],"ms":1,"at":0,"as":0,
+ "rctrl":1,"top":8,"atp":0,"co":"pink","lz":1,"st":60,"rf_ch":2,"crc":1,
+ "lua":0,"noack":0,"ocn":4,"oci":0,"ocs":[129,130,134,132],"ec":1,"dgom":1,
+ "sst":"PAW3395"}
+```
+
+The reversible RAM-only write test also passes through the receiver:
+polling `125 → 500 → 125 Hz`, each step read back through `QUERY` on channel
+`0`. `READ_RSSI` answers with `42` on the paired link and `30` on the bare
+dongle.
+
+Note that the 2.4G address (`00:00:0c:20:00:a2`) differs from the wired
+Bluetooth-style address (`e2:63:09:d6:c1:29`); the firmware reports whichever
+link is active.
+
 ## Legacy `SYNC` packet
 
 The legacy `RAWMHUB.exe` v1.7.0.2 contains the literal `SYNC!@#$%^` at file
@@ -103,4 +128,3 @@ catalogue entry lists only 125–1000 Hz.
 
 The 2.4G receiver is **never polled** for battery or status. All telemetry is
 passive, driven by inbound `NOTIFY` frames.
-

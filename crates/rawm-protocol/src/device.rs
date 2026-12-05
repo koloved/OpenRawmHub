@@ -105,7 +105,7 @@ pub static MODELS: &[DeviceModel] = &[
     },
     DeviceModel {
         id: "sa-mh01-24g",
-        name: "RAWM SA-MH01 (2.4G receiver)",
+        name: "RAWM SA-MH01 (2.4G)",
         kind: DeviceKind::Mouse,
         vid: RAWM_VID,
         pid: 0x232A,
