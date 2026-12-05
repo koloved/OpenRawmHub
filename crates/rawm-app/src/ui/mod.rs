@@ -140,21 +140,6 @@ impl fmt::Display for ActionOption {
     }
 }
 
-/// Every action offered in the button editor.
-const ACTIONS: &[ActionOption] = &[
-    ActionOption(Action::Disabled),
-    ActionOption(Action::Mouse(MouseButton::Left)),
-    ActionOption(Action::Mouse(MouseButton::Right)),
-    ActionOption(Action::Mouse(MouseButton::Middle)),
-    ActionOption(Action::Mouse(MouseButton::Back)),
-    ActionOption(Action::Mouse(MouseButton::Forward)),
-    ActionOption(Action::DpiUp),
-    ActionOption(Action::DpiDown),
-    ActionOption(Action::DpiCycle),
-    ActionOption(Action::ProfileNext),
-    ActionOption(Action::ProfilePrev),
-];
-
 /// A connected device, rendered by the device picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceOption {
@@ -228,8 +213,6 @@ pub enum Message {
     SleepTime(u16),
     /// The key delay slider moved.
     KeyDelay(u8),
-    /// A button assignment changed.
-    ButtonAction(usize, ActionOption),
     /// The brightness slider moved.
     Brightness(u8),
     /// The lighting mode was selected.
@@ -442,11 +425,6 @@ impl App {
             Message::AngleTuning(value) => self.angle_tuning = value,
             Message::SleepTime(value) => self.sleep_time = value,
             Message::KeyDelay(value) => self.key_delay = value,
-            Message::ButtonAction(index, option) => {
-                if let Some(slot) = self.buttons.buttons.get_mut(index) {
-                    *slot = option.0;
-                }
-            }
             Message::Brightness(value) => self.brightness = value,
             Message::LightMode(value) => self.light_mode = value,
             Message::ColorHex(value) => self.color_hex = value,
@@ -785,17 +763,21 @@ impl App {
             list = list.push(
                 row![
                     text(label).size(13).width(Length::Fixed(40.0)),
-                    pick_list(
-                        ACTIONS.to_vec(),
-                        Some(ActionOption(*action)),
-                        move |option| Message::ButtonAction(index, option),
-                    ),
+                    text(ActionOption(*action).to_string()).size(12),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
             );
         }
-        card(self.t("label.buttons"), list)
+        column![
+            card(self.t("label.buttons"), list),
+            card(
+                self.t("label.coming_v1_1"),
+                text(self.t("label.buttons_readonly")).size(12),
+            ),
+        ]
+        .spacing(12)
+        .into()
     }
 
     fn lighting(&self) -> Element<'_, Message> {

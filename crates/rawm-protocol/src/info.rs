@@ -330,7 +330,9 @@ fn parse_value(text: &str) -> Option<String> {
             None
         }
         _ => {
-            let end = text.find([',', '}', ']']).unwrap_or(text.len());
+            // A value without a delimiter is still arriving; accepting it would
+            // pin a truncated number such as `1` from `1000`.
+            let end = text.find([',', '}', ']'])?;
             let value = text[..end].trim();
             (!value.is_empty()).then(|| value.to_owned())
         }

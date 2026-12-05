@@ -98,9 +98,11 @@ Honest status of what has actually been exercised:
 | `iced` window | builds and launches on Windows |
 | Physical `SA-MH01` read-only query | **verified** — firmware 1.9.3, battery 100 %, CPI 1600, 125 Hz |
 | Physical `SA-MH01` RAM-only write | **verified** — polling 125 → 500 → 125 Hz, read back each time |
+| Physical `SA-MH01` 2.4G receiver query | **verified** — firmware 1.9.1, `READ_RSSI` answers |
+| Physical `SA-MH01` 2.4G paired-device write | **pending** — the dongle reports `esb_ch: 255` (no paired mouse) |
 | Physical `SA-MH01` flash write (`0x34`) | **not exercised** — no need to touch the onboard profile |
-| Physical `SA-MH01` button remapping | **not sent** — the payload is unconfirmed |
-| Physical keyboards | **not yet verified** |
+| Physical `SA-MH01` button remapping | **deferred to v1.1** — the `0x16`/`0x18` payload is unconfirmed; the UI shows the tab read-only |
+| Physical keyboards | **deferred to v1.1** — the `RY` command set is unconfirmed |
 | Linux Wayland and macOS | **not yet verified** — CI only |
 
 ### Measured on Windows (release build, live wired `SA-MH01` + receiver)

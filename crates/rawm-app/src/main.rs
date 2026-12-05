@@ -61,10 +61,10 @@ fn run(args: Args) -> error::Result<()> {
         return print_status();
     }
     if args.probe {
-        return probe::run(args.mock);
+        return probe::run(args.mock, args.pid);
     }
     if args.write_test {
-        return probe::write_test(args.mock);
+        return probe::write_test(args.mock, args.pid);
     }
     match args.mode {
         Mode::Daemon => daemon::Daemon::new(args)?.run(),

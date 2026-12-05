@@ -31,6 +31,8 @@ pub struct Args {
     pub probe: bool,
     /// Run the reversible RAM-only write test.
     pub write_test: bool,
+    /// Restrict the probe to a single product identifier.
+    pub pid: Option<u16>,
 }
 
 impl Default for Args {
@@ -43,6 +45,7 @@ impl Default for Args {
             status: false,
             probe: false,
             write_test: false,
+            pid: None,
         }
     }
 }
@@ -72,6 +75,12 @@ impl Args {
                 "--status" => args.status = true,
                 "--probe" => args.probe = true,
                 "--write-test" => args.write_test = true,
+                other if other.starts_with("--pid=") => {
+                    let value = &other["--pid=".len()..];
+                    let parsed = u16::from_str_radix(value.trim_start_matches("0x"), 16)
+                        .map_err(|_| format!("invalid --pid value: {value}"))?;
+                    args.pid = Some(parsed);
+                }
                 "--help" | "-h" => return Err(help_text()),
                 "--version" | "-V" => return Err(version_text()),
                 other => return Err(format!("unknown argument: {other}\n\n{}", help_text())),
@@ -108,6 +117,7 @@ pub fn help_text() -> String {
            --status      Print the daemon state as JSON and exit\n\
            --probe       Enumerate HID interfaces and run a read-only query\n\
            --write-test  Run the reversible RAM-only write test\n\
+           --pid=HEX     Restrict the probe to one product id (e.g. --pid=232A)\n\
            -h, --help    Print this help\n\
            -V, --version Print the version\n",
         env!("CARGO_PKG_VERSION")

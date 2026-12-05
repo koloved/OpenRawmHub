@@ -30,8 +30,11 @@ windows-sys = { version = "0.61", features = [
 tray-icon = "0.28"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = "0.3"
+# `blocking` keeps the StatusNotifierItem client off `tokio`, which the daemon
+# must not link (AGENTS.md §1).
+ksni = { version = "0.3", default-features = false, features = ["blocking"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = "0.28"
+libc = "0.2"

@@ -128,6 +128,12 @@ const TABLE: &[Entry] = &[
         "Профиль по умолчанию",
     ),
     ("label.no_rules", "No rules yet", "Правил пока нет"),
+    ("label.coming_v1_1", "Coming in v1.1", "Появится в v1.1"),
+    (
+        "label.buttons_readonly",
+        "Button remapping needs a protocol capture. The current assignments are shown read-only.",
+        "Переназначение кнопок требует захвата протокола. Текущие назначения показаны только для чтения.",
+    ),
     ("trigger.while_running", "While running", "Пока запущено"),
     ("trigger.focus", "On focus", "При фокусе"),
     ("label.refresh", "Refresh", "Обновить"),

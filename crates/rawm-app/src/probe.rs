@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 ///
 /// Returns an error when no vendor collection is present or the device does
 /// not answer the query.
-pub fn run(mock: bool) -> Result<()> {
+pub fn run(mock: bool, pid: Option<u16>) -> Result<()> {
     let mut transport: Box<dyn HidTransport> = if mock {
         Box::new(MockTransport::with_default_devices())
     } else {
@@ -45,7 +45,12 @@ pub fn run(mock: bool) -> Result<()> {
 
     let mut candidates: Vec<_> = devices
         .iter()
-        .filter(|info| info.is_rawm() && info.is_vendor_collection() && info.model().is_some())
+        .filter(|info| {
+            info.is_rawm()
+                && info.is_vendor_collection()
+                && info.model().is_some()
+                && pid.is_none_or(|wanted| info.product_id == wanted)
+        })
         .cloned()
         .collect();
     // Prefer a wired device: a receiver with no paired mouse still answers, and
@@ -77,7 +82,7 @@ pub fn run(mock: bool) -> Result<()> {
             }
         }
     }
-    let session =
+    let mut session =
         session.ok_or_else(|| Error::Ipc("no RAWM device answered the query".to_owned()))?;
     println!("model:    {}", session.model.name);
     println!(
@@ -103,6 +108,11 @@ pub fn run(mock: bool) -> Result<()> {
     println!("ripple:   {}", session.param.ripple_control);
     println!("onboard:  slot {}", session.onboard_index);
     println!("dpi table: {:?}", session.param.dpi_levels);
+    match session.read_rssi() {
+        Ok(Some(rssi)) => println!("rssi:     {rssi} (raw)"),
+        Ok(None) => println!("rssi:     no answer to READ_RSSI"),
+        Err(error) => println!("rssi:     READ_RSSI failed: {error}"),
+    }
     println!("\nraw info JSON:");
     println!(
         "{}",
@@ -133,7 +143,7 @@ pub fn run(mock: bool) -> Result<()> {
 ///
 /// Returns an error when the device does not answer or a read-back does not
 /// match what was written.
-pub fn write_test(mock: bool) -> Result<()> {
+pub fn write_test(mock: bool, pid: Option<u16>) -> Result<()> {
     let mut transport: Box<dyn HidTransport> = if mock {
         Box::new(MockTransport::with_default_devices())
     } else {
@@ -142,7 +152,12 @@ pub fn write_test(mock: bool) -> Result<()> {
     let devices = transport.enumerate()?;
     let mut candidates: Vec<_> = devices
         .iter()
-        .filter(|info| info.is_rawm() && info.is_vendor_collection() && info.model().is_some())
+        .filter(|info| {
+            info.is_rawm()
+                && info.is_vendor_collection()
+                && info.model().is_some()
+                && pid.is_none_or(|wanted| info.product_id == wanted)
+        })
         .cloned()
         .collect();
     candidates.sort_by_key(|info| {

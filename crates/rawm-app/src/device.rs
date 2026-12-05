@@ -138,6 +138,7 @@ impl DeviceSession {
         // last `}`.
         let text = self.info_text.clone();
         let mut search = 0;
+        let mut best: Option<DeviceInfo> = None;
         while let Some(offset) = text[search..].find('{') {
             let open = search + offset;
             let mut depth = 0i32;
@@ -164,7 +165,9 @@ impl DeviceSession {
                             if let Ok(info) = DeviceInfo::parse(candidate)
                                 && info.looks_like_info()
                             {
-                                return Some(info);
+                                // Keep scanning: a later copy is the most
+                                // recent answer and is never truncated.
+                                best = Some(info);
                             }
                             break;
                         }
@@ -173,6 +176,9 @@ impl DeviceSession {
                 }
             }
             search = open + 1;
+        }
+        if best.is_some() {
+            return best;
         }
         // The wired firmware interleaves retransmissions, so fall back to the
         // field-wise recovery the vendor uses.
@@ -318,6 +324,23 @@ impl DeviceSession {
     pub fn reboot(&mut self) -> Result<()> {
         self.send_frame(&Frame::action(CfgId::Reboot, 0))?;
         Ok(())
+    }
+
+    /// Sends `READ_RSSI (0x42)` and waits for the `NOTIFY 0x1C` answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Hid`] when the action cannot be sent.
+    pub fn read_rssi(&mut self) -> Result<Option<u8>> {
+        self.send_frame(&Frame::action(CfgId::ReadRssi, 0))?;
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            if let Some(NotifyEvent::Rssi(value)) = self.poll()? {
+                self.rssi = Some(value);
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads one pending report without blocking.

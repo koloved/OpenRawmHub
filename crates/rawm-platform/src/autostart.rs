@@ -133,7 +133,7 @@ mod platform {
     fn desktop_file() -> PathBuf {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| dirs::config_dir())
+            .or_else(dirs::config_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         config.join("autostart").join("openrawmhub.desktop")
     }
