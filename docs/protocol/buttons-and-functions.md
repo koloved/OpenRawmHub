@@ -17,7 +17,7 @@ However, **no source in this investigation documents the `CMD`-protocol
   (`[2]=deviceId, [3]=cmd, [4]=group, [5]=subcmd`), which the `SA-MH01` does not
   speak.
 
-Because AGENTS.md forbids sending unverified packet tables to hardware, v1
+Because AGENTS.md forbids sending unverified packet tables to hardware, 0.1
 **does not write button mappings**. The data model and the UI editor exist, and
 the map round-trips through JSON profiles, but the daemon never transmits it.
 
@@ -92,7 +92,7 @@ The legacy binary stores button configuration as JSON (`mouse_keys` →
 in native code without a named constant. **The `0x16` / `0x18` payload layout
 cannot be recovered from this binary by string cross-referencing.**
 
-`MOUSE_KEY` and `MOUSE_FUNCTION` therefore stay `unconfirmed`, and v1 continues
+`MOUSE_KEY` and `MOUSE_FUNCTION` therefore stay `unconfirmed`, and 0.1 continues
 to never transmit them.
 
 ## Current model
@@ -114,4 +114,4 @@ to never transmit them.
 ## Deferred
 
 Macros (`macro`, `steps`, `duration`, `wait`, `long_press`, `toggle_repeat`) are
-confirmed to exist in the vendor schema but are out of scope for v1.
+confirmed to exist in the vendor schema but are out of scope for 0.1.

@@ -14,7 +14,7 @@ carries an explicit confidence marker.
 
 Code that serializes a field marked `inferred` is covered by round-trip unit
 tests and exercised against `MockTransport`. Code for `unconfirmed` fields does
-not exist in v1.
+not exist in 0.1.
 
 ## Reverse-engineering targets
 

@@ -1,5 +1,13 @@
 # OpenRawmHub
 
+> **Status: 0.1 — early preview, not a finished product.**
+>
+> Only the wired and 2.4G `SA-MH01` mouse has been exercised on real hardware,
+> and only for reading state and writing DPI/polling/sensor settings to RAM.
+> The UI has never been reviewed by a designer, the keyboard path is a stub,
+> button remapping is not implemented, and the Linux and macOS builds have only
+> been compiled and unit-tested. Expect rough edges.
+
 A fast, lightweight, cross-platform configurator and background profile manager
 for RAWM gaming mice and keyboards, written in pure Rust.
 
@@ -25,7 +33,7 @@ and a separate GUI process is started only when you open the settings window.
 - **English and Russian UI** — every string is translated through a key-based
   dictionary.
 
-## Supported devices (v1)
+## Supported devices (0.1)
 
 | Model | Kind | VID:PID | Transport |
 |---|---|---|---|
@@ -34,7 +42,7 @@ and a separate GUI process is started only when you open the settings window.
 | RAWM AK60 | keyboard | `1915:2345` | wired |
 | RAWM Z68A | keyboard | `1915:2342` | wired |
 
-Bluetooth is out of scope for v1. On Linux only Wayland is supported.
+Bluetooth is out of scope for 0.1. On Linux only Wayland is supported.
 
 ## Building
 
@@ -101,8 +109,8 @@ Honest status of what has actually been exercised:
 | Physical `SA-MH01` 2.4G receiver query | **verified** — firmware 1.9.1, `READ_RSSI` answers |
 | Physical `SA-MH01` 2.4G paired-device write | **verified** — channel `0xC0\|0`, polling 125 → 500 → 125 Hz, read back each time |
 | Physical `SA-MH01` flash write (`0x34`) | **not exercised** — no need to touch the onboard profile |
-| Physical `SA-MH01` button remapping | **deferred to v1.1** — the `0x16`/`0x18` payload is unconfirmed; the UI shows the tab read-only |
-| Physical keyboards | **deferred to v1.1** — the `RY` command set is unconfirmed |
+| Physical `SA-MH01` button remapping | **deferred to 0.2** — the `0x16`/`0x18` payload is unconfirmed; the UI shows the tab read-only |
+| Physical keyboards | **deferred to 0.2** — the `RY` command set is unconfirmed |
 | CI: Windows, Ubuntu, macOS | **green** — fmt, clippy `-D warnings`, tests and the dependency guard |
 | Linux Wayland and macOS runtime | **not yet verified** — CI compiles and tests them, no hardware session |
 
@@ -125,6 +133,30 @@ process. The UI is well inside its 50 MB budget.
 The packet layouts in `docs/protocol/` are marked `inferred` where the vendor
 binary did not confirm them. They must be validated against a live capture
 before being trusted on hardware.
+
+## Known limitations in 0.1
+
+This is a preview build. What is missing or unpolished:
+
+- **Button remapping does nothing.** The tab lists the current assignments
+  read-only. The `0x16` / `0x18` payload could not be recovered from either
+  vendor binary, and nothing is sent to the device.
+- **Keyboards are a stub.** Detection, the `HS` handshake and the base screen
+  exist; no keymap, actuation, Rapid Trigger, SOCD/MT/RS/DKS or per-key RGB
+  command is implemented.
+- **The UI has not been design-reviewed.** Layout, spacing and the custom pill
+  toggles are functional, not polished. Only the Performance, Profiles,
+  Settings and Debug tabs have been exercised; Lighting writes are wired but
+  untested on hardware.
+- **The tray is Windows-only.** On Linux the tray is a no-op stub, and the
+  auto-profile watcher only tracks processes (no compositor focus events).
+- **macOS has never run.** It compiles and passes unit tests in CI; the tray,
+  watchers and HID backend are unverified.
+- **Auto-profiles are untested end to end.** The rule engine is unit-tested and
+  the rules editor works, but no real game was used to trigger a switch.
+- **No installer.** The build is a portable executable plus this repository.
+- **Flash writes are deliberately not automated.** `0x34` is only sent when you
+  press "Save to onboard slot".
 
 ## License
 

@@ -1,6 +1,6 @@
-# The v3.0 "new protocol" (deferred to v1.1)
+# The v3.0 "new protocol" (deferred to 0.2)
 
-**Status: `unconfirmed` on hardware. Not implemented in v1.**
+**Status: `unconfirmed` on hardware. Not implemented in 0.1.**
 
 `RAWM HUBv3.0 beta` speaks a completely different protocol from the `CMD`
 protocol used by the `SA-MH01`. It targets the newer devices only:
@@ -116,9 +116,9 @@ The bundle contains a full bootloader path (`enterBL`, `erase`, `program`,
 ## Why this is deferred
 
 1. No v3.0 device is available for verification.
-2. The `SA-MH01` does not speak this protocol, so v1 is not blocked by it.
+2. The `SA-MH01` does not speak this protocol, so 0.1 is not blocked by it.
 3. AGENTS.md forbids shipping unverified packet tables.
 
 When a `V4 GT` or `NYX60` becomes available, the command table above is the
-starting point for a v1.1 implementation.
+starting point for a 0.2 implementation.
 

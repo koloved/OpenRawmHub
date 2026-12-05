@@ -1,6 +1,6 @@
 # RAWM SA-MH01
 
-The physical verification target for v1.
+The physical verification target for 0.1.
 
 ## Identifiers
 
@@ -115,12 +115,12 @@ link is active.
 The legacy `RAWMHUB.exe` v1.7.0.2 contains the literal `SYNC!@#$%^` at file
 offset `0x3DF508`. The packet is `0xC0 0x92 ... SYNC!@#$%^`. **Status:
 `inferred`** — the literal is confirmed, its role in a legacy firmware session
-is not. v1 does not send it.
+is not. 0.1 does not send it.
 
 ## 4K / 8K receivers
 
 `X-Polling`, `Wireless Turbo` and the `0x27` channel toggle are **not**
-implemented for the `SA-MH01` in v1. The `0x27` identifier is confirmed as the
+implemented for the `SA-MH01` in 0.1. The `0x27` identifier is confirmed as the
 firmware channel selector (`RAWM Gaming` / `Standard`), but the `SA-MH01`
 catalogue entry lists only 125–1000 Hz.
 

@@ -16,7 +16,7 @@ first byte is `0xF5`; the device answers with a report whose bytes `1..=3` are
 **Status: `inferred`** — the command byte is confirmed, the reply layout is a
 documented model.
 
-## Confirmed in v1
+## Confirmed in 0.1
 
 | Feature | Status |
 |---|---|
@@ -27,7 +27,7 @@ documented model.
 | Detection and `MockTransport` | implemented |
 | Base device screen | implemented |
 
-## Deferred to v1.1 / community verification
+## Deferred to 0.2 / community verification
 
 The following are **not** implemented for live hardware writes, because their
 exact packet formats could not be confirmed from `RAWM HUBv3.0 beta.exe`
