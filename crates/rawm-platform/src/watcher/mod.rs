@@ -63,6 +63,9 @@ impl Watcher {
     }
 }
 
+// The macOS fallback returns `Unsupported` without spawning, so the helper is
+// unused there.
+#[allow(dead_code)]
 fn spawn_thread(
     name: &str,
     body: impl FnOnce(Sender<WatchEvent>) + Send + 'static,
