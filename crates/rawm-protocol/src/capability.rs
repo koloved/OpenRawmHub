@@ -2,6 +2,68 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Physical button identifier used for normalized mouse map hotspots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ButtonId {
+    /// Primary left click (`M1`).
+    M1,
+    /// Secondary right click (`M2`).
+    M2,
+    /// Wheel click (`M3`).
+    M3,
+    /// Side button (`M4`).
+    M4,
+    /// Side button (`M5`).
+    M5,
+    /// Top DPI / extra button (`M6`).
+    M6,
+    /// Bottom / extra button (`M7`).
+    M7,
+    /// Eighth button (`M8`).
+    M8,
+}
+
+impl ButtonId {
+    /// Returns the zero-based index (`0..=7`) matching [`crate::buttons::MouseKeyMap::buttons`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::M1 => 0,
+            Self::M2 => 1,
+            Self::M3 => 2,
+            Self::M4 => 3,
+            Self::M5 => 4,
+            Self::M6 => 5,
+            Self::M7 => 6,
+            Self::M8 => 7,
+        }
+    }
+
+    /// Returns the short UI label (`M1`..`M8`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::M1 => "M1",
+            Self::M2 => "M2",
+            Self::M3 => "M3",
+            Self::M4 => "M4",
+            Self::M5 => "M5",
+            Self::M6 => "M6",
+            Self::M7 => "M7",
+            Self::M8 => "M8",
+        }
+    }
+}
+
+/// Reusable vector silhouette asset used by the interactive `Buttons` map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseSilhouette {
+    /// No interactive SVG map mapped (UI expands assignment controls cleanly).
+    None,
+    /// Symmetric RAWM shell (`assets/mouse-sa-mh01.svg`).
+    Symmetric,
+}
+
 /// Lift-off distance setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lod {
@@ -133,7 +195,7 @@ pub struct KeyboardCapability {
 }
 
 /// Everything the UI and the protocol layer need to know about a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeviceCapability {
     /// DPI range and granularity.
     pub dpi: DpiCapability,
@@ -143,6 +205,10 @@ pub struct DeviceCapability {
     pub lods: &'static [Lod],
     /// Number of remappable buttons.
     pub buttons: u8,
+    /// Reusable vector mouse silhouette asset.
+    pub silhouette: MouseSilhouette,
+    /// Normalized `(0.0..=1.0)` clickable hotspot coordinates `(button, x, y)` in SVG space.
+    pub button_hotspots: &'static [(ButtonId, f32, f32)],
     /// Whether the device has configurable lighting.
     pub lighting: bool,
     /// Number of onboard memory slots.
@@ -197,6 +263,16 @@ pub const SA_MH01: DeviceCapability = DeviceCapability {
     polling_rates: &[125, 250, 500, 1000],
     lods: &[Lod::Low, Lod::High],
     buttons: 7,
+    silhouette: MouseSilhouette::Symmetric,
+    button_hotspots: &[
+        (ButtonId::M1, 0.32, 0.22),
+        (ButtonId::M2, 0.68, 0.22),
+        (ButtonId::M3, 0.50, 0.20),
+        (ButtonId::M4, 0.18, 0.39),
+        (ButtonId::M5, 0.18, 0.52),
+        (ButtonId::M6, 0.50, 0.39),
+        (ButtonId::M7, 0.50, 0.80),
+    ],
     lighting: true,
     onboard_slots: 5,
     battery: true,
@@ -224,6 +300,8 @@ pub const AK60: DeviceCapability = DeviceCapability {
     polling_rates: &[125, 250, 500, 1000],
     lods: &[],
     buttons: 0,
+    silhouette: MouseSilhouette::None,
+    button_hotspots: &[],
     lighting: true,
     onboard_slots: 0,
     battery: false,
@@ -261,6 +339,8 @@ pub const Z68A: DeviceCapability = DeviceCapability {
     polling_rates: &[125, 250, 500, 1000],
     lods: &[],
     buttons: 0,
+    silhouette: MouseSilhouette::None,
+    button_hotspots: &[],
     lighting: true,
     onboard_slots: 0,
     battery: false,

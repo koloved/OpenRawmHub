@@ -2,6 +2,7 @@
 
 use rawm_protocol::buttons::MouseKeyMap;
 use rawm_protocol::color::Rgb;
+use rawm_protocol::macros::MacroDef;
 use rawm_protocol::mouse::MouseParam;
 use serde::{Deserialize, Serialize};
 
@@ -384,6 +385,9 @@ pub struct AppConfig {
     /// Runtime diagnostic capture mode (`Off`, `Standard`, `Developer`).
     #[serde(default)]
     pub debug_mode: DebugMode,
+    /// User-defined macro library referenced by button assignments (`Action::Macro`).
+    #[serde(default)]
+    pub macros: Vec<MacroDef>,
 }
 
 const fn default_accent() -> Rgb {
@@ -405,6 +409,7 @@ impl Default for AppConfig {
             auto_profiles_paused: false,
             debug_tab: false,
             debug_mode: DebugMode::Off,
+            macros: Vec::new(),
         }
     }
 }

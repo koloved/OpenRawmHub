@@ -522,12 +522,36 @@ pub enum Action {
     Media(MediaKey),
     /// Emits a keyboard key combination (`MOUSE_KEY_TYPE_KBD`).
     Key(KeyCombo),
+    /// Plays a stored multi-step macro (`CFG.MACRO 0x05`).
+    Macro {
+        /// Identifier matching [`crate::macros::MacroDef::id`].
+        id: u32,
+    },
 }
 
 impl Action {
+    /// Encodes this action for `trigger_ids` into wire `CMD_CONFIG` frames (`0x16` / `0x18`),
+    /// resolving any [`Action::Macro`] against `macros`.
+    #[must_use]
+    pub fn to_config_frames_with_macros(
+        self,
+        trigger_ids: &[u8],
+        cpi_step: u16,
+        macros: &[crate::macros::MacroDef],
+    ) -> Vec<Frame> {
+        if let Self::Macro { id } = self {
+            return macros
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.to_config_frames(trigger_ids))
+                .unwrap_or_default();
+        }
+        self.to_config_frames(trigger_ids, cpi_step)
+    }
+
     /// Encodes this action for `trigger_ids` into wire `CMD_CONFIG` frames (`0x16` / `0x18`).
     ///
-    /// Returns an empty vector for host-only actions (`ProfileNext`, `ProfilePrev`).
+    /// Returns an empty vector for host-only actions (`ProfileNext`, `ProfilePrev`) or unresolved macros.
     #[must_use]
     pub fn to_config_frames(self, trigger_ids: &[u8], cpi_step: u16) -> Vec<Frame> {
         if trigger_ids.is_empty() || trigger_ids.len() > 2 {
@@ -647,7 +671,7 @@ impl Action {
                 function_id::SHOW_POWER,
                 0,
             )],
-            Self::ProfileNext | Self::ProfilePrev => Vec::new(),
+            Self::ProfileNext | Self::ProfilePrev | Self::Macro { .. } => Vec::new(),
         }
     }
 }
@@ -869,6 +893,29 @@ impl MouseKeyMap {
             .any(|action| matches!(action, Action::Mouse(MouseButton::Left)))
     }
 
+    /// Builds the `CMD_CONFIG` sequence (`0x03` optional reset + `0x16`/`0x18`/`0x05` per button)
+    /// resolving any `Action::Macro` against `macros`.
+    #[must_use]
+    pub fn to_config_frames_with_macros(
+        self,
+        button_count: usize,
+        cpi_step: u16,
+        include_reset: bool,
+        macros: &[crate::macros::MacroDef],
+    ) -> Vec<Frame> {
+        let count = button_count.min(MAX_BUTTONS);
+        let mut frames = Vec::with_capacity(count + usize::from(include_reset));
+        if include_reset {
+            frames.push(Frame::reset_keys());
+        }
+        for (idx, action) in self.buttons[..count].iter().enumerate() {
+            if let Some(tid) = button_trigger_id(idx) {
+                frames.extend(action.to_config_frames_with_macros(&[tid], cpi_step, macros));
+            }
+        }
+        frames
+    }
+
     /// Builds the `CMD_CONFIG` sequence (`0x03` optional reset + `0x16`/`0x18` per button)
     /// for `button_count` buttons (`M1..M{button_count}`).
     #[must_use]
@@ -878,17 +925,7 @@ impl MouseKeyMap {
         cpi_step: u16,
         include_reset: bool,
     ) -> Vec<Frame> {
-        let count = button_count.min(MAX_BUTTONS);
-        let mut frames = Vec::with_capacity(count + usize::from(include_reset));
-        if include_reset {
-            frames.push(Frame::reset_keys());
-        }
-        for (idx, action) in self.buttons[..count].iter().enumerate() {
-            if let Some(tid) = button_trigger_id(idx) {
-                frames.extend(action.to_config_frames(&[tid], cpi_step));
-            }
-        }
-        frames
+        self.to_config_frames_with_macros(button_count, cpi_step, include_reset, &[])
     }
 
     /// Builds the wire frame(s) for a single button index (`0 => M1`) without `CFG.RESET`.

@@ -20,6 +20,7 @@ pub const ACCENT_PRESETS: [(&str, Rgb); 6] = [
 /// Derived surface and text tokens for the active theme.
 #[derive(Debug, Clone, Copy)]
 pub struct Tokens {
+    pub is_dark: bool,
     pub window_bg: Color,
     pub sidebar_bg: Color,
     pub card_bg: Color,
@@ -48,6 +49,7 @@ impl Tokens {
         let accent_soft = Color { a: 0.16, ..accent };
         if is_dark {
             Self {
+                is_dark: true,
                 window_bg: Color::from_rgb8(0x0E, 0x11, 0x17),
                 sidebar_bg: Color::from_rgb8(0x13, 0x17, 0x20),
                 card_bg: Color::from_rgb8(0x18, 0x1C, 0x26),
@@ -66,6 +68,7 @@ impl Tokens {
             }
         } else {
             Self {
+                is_dark: false,
                 window_bg: Color::from_rgb8(0xF3, 0xF5, 0xF9),
                 sidebar_bg: Color::from_rgb8(0xE9, 0xED, 0xF4),
                 card_bg: Color::WHITE,
@@ -230,7 +233,7 @@ pub fn neutral_button<'a, M: Clone + 'a>(
     padding: [u16; 2],
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    let mut btn = button(text(label.into()).size(size))
+    let mut btn = button(text(label.into()).size(size).wrapping(text::Wrapping::None))
         .padding(Padding::from(padding))
         .style(move |_, status| {
             let bg = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
@@ -267,7 +270,7 @@ pub fn accent_button<'a, M: Clone + 'a>(
     padding: [u16; 2],
     message: M,
 ) -> Element<'a, M> {
-    button(text(label.into()).size(size))
+    button(text(label.into()).size(size).wrapping(text::Wrapping::None))
         .on_press(message)
         .padding(Padding::from(padding))
         .style(move |_, status| {
@@ -300,7 +303,7 @@ pub fn segmented_button<'a, M: Clone + 'a>(
     mono: bool,
     message: M,
 ) -> Element<'a, M> {
-    let mut txt = text(label.into()).size(11);
+    let mut txt = text(label.into()).size(11).wrapping(text::Wrapping::None);
     if mono {
         txt = txt.font(Font::MONOSPACE);
     }
@@ -308,6 +311,46 @@ pub fn segmented_button<'a, M: Clone + 'a>(
         .on_press(message)
         .width(Length::Fill)
         .padding(Padding::from([5, 6]))
+        .style(move |_, status| {
+            let bg = if selected {
+                tokens.accent
+            } else if matches!(status, button::Status::Hovered) {
+                tokens.control_hover
+            } else {
+                tokens.control_bg
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if selected {
+                    tokens.accent_text
+                } else {
+                    tokens.text
+                },
+                border: Border {
+                    color: if selected {
+                        tokens.accent
+                    } else {
+                        tokens.border
+                    },
+                    width: 1.0,
+                    radius: border::Radius::from(6.0),
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+pub fn compact_toggle_button<'a, M: Clone + 'a>(
+    tokens: Tokens,
+    label: impl Into<String>,
+    selected: bool,
+    message: M,
+) -> Element<'a, M> {
+    button(text(label.into()).size(11).wrapping(text::Wrapping::None))
+        .on_press(message)
+        .width(Length::Shrink)
+        .padding(Padding::from([5, 10]))
         .style(move |_, status| {
             let bg = if selected {
                 tokens.accent

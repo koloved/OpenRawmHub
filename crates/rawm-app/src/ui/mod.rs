@@ -3,19 +3,21 @@
 //! Closing the window ends the `--ui` process completely, returning 100% of
 //! GUI memory to the OS while the `--daemon` process remains in the tray.
 
+mod dropdown;
 mod style;
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use dropdown::dropdown;
 use iced::futures::SinkExt;
 use iced::mouse;
 use iced::widget::{
-    button, column, container, mouse_area, pick_list, row, scrollable, svg, text, text_input,
+    button, column, container, mouse_area, row, scrollable, stack, svg, text, text_input,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task,
-    Theme, border, clipboard, stream, theme, window,
+    Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Subscription,
+    Task, Theme, border, clipboard, keyboard, stream, theme, window,
 };
 use rawm_platform::{
     AppPaths, DiscoveredApp, browse_executable, discover_installed_apps, system_prefers_dark,
@@ -28,9 +30,10 @@ use rawm_protocol::buttons::{
     Action, COMMON_HID_KEYS, KeyCombo, MediaKey, Modifiers, MouseButton, MouseKeyMap,
     ScrollDirection, hid_usage_label,
 };
-use rawm_protocol::capability::{DeviceCapability, Lod, PowerMode, SA_MH01};
+use rawm_protocol::capability::{DeviceCapability, Lod, MouseSilhouette, PowerMode, SA_MH01};
 use rawm_protocol::color::Rgb;
 use rawm_protocol::device::{Transport, find_model_by_id};
+use rawm_protocol::macros::{MacroDef, MacroStep, MacroTarget, MacroTrigger};
 use rawm_protocol::mouse::MouseParam;
 
 use crate::i18n::{Lang, translate};
@@ -38,12 +41,35 @@ use crate::ipc::{
     DaemonState, DeviceSnapshot, PacketDirection, PacketLogEntry, Request, Response, call,
 };
 use style::{
-    ACCENT_PRESETS, Tokens, accent_button, card, compact_card, divider, hspace, neutral_button,
-    pill_badge, pill_toggle, segmented_button, sidebar_nav_button, stage_color, themed_slider,
-    titlebar_button, toggle_row, vspace, with_tooltip,
+    ACCENT_PRESETS, Tokens, accent_button, card, compact_card, compact_toggle_button, divider,
+    hspace, neutral_button, pill_badge, pill_toggle, segmented_button, sidebar_nav_button,
+    stage_color, themed_slider, titlebar_button, toggle_row, vspace, with_tooltip,
 };
 
 const APP_SVG_BYTES: &[u8] = include_bytes!("../../../../assets/openrawmhub.svg");
+const MOUSE_SA_MH01_SVG: &str = include_str!("../../../../assets/mouse-sa-mh01.svg");
+
+fn build_light_mouse_svg() -> String {
+    let mut svg_src = MOUSE_SA_MH01_SVG.to_owned();
+    for (dark, light) in [
+        ("#2D3340", "#E8ECF2"),
+        ("#1E232D", "#DDE3EC"),
+        ("#12151B", "#CFD6E2"),
+        ("#3E4656", "#C8D0DC"),
+        ("#1C2029", "#B8C2D0"),
+        ("#343B4A", "#A8B2C2"),
+        ("#2A303C", "#D5DCE6"),
+        ("#475063", "#9AA4B5"),
+        ("#0C0E13", "#7B8494"),
+        ("#0D1016", "#CBD2DE"),
+        ("#323846", "#9AA4B5"),
+        ("#4E586C", "#8E98A8"),
+        ("#141820", "#CFD6E2"),
+    ] {
+        svg_src = svg_src.replace(dark, light);
+    }
+    svg_src
+}
 
 /// Delay before slider / DPI edits flush to the daemon over IPC.
 const UI_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -81,6 +107,8 @@ pub enum Tab {
     Buttons,
     /// Lighting mode & brightness.
     Lighting,
+    /// Macro recorder & library.
+    Macros,
     /// Software profiles & Titan-Control-style monitored applications.
     Profiles,
     /// Application preferences.
@@ -90,10 +118,11 @@ pub enum Tab {
 }
 
 impl Tab {
-    const PRIMARY: [Self; 4] = [
+    const PRIMARY: [Self; 5] = [
         Self::Performance,
         Self::Buttons,
         Self::Lighting,
+        Self::Macros,
         Self::Profiles,
     ];
 
@@ -102,6 +131,7 @@ impl Tab {
             Self::Performance => "tab.performance",
             Self::Buttons => "tab.buttons",
             Self::Lighting => "tab.lighting",
+            Self::Macros => "tab.macros",
             Self::Profiles => "tab.profiles",
             Self::Settings => "tab.settings",
             Self::Debug => "tab.debug",
@@ -137,39 +167,42 @@ impl fmt::Display for LangOption {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActionOption(pub Action);
+#[derive(Debug, Clone)]
+pub struct ActionOption {
+    pub action: Action,
+    pub label: String,
+}
 
-impl fmt::Display for ActionOption {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Action::Disabled => formatter.write_str("Disabled"),
-            Action::Mouse(MouseButton::Left) => formatter.write_str("Left click"),
-            Action::Mouse(MouseButton::Right) => formatter.write_str("Right click"),
-            Action::Mouse(MouseButton::Middle) => formatter.write_str("Middle click"),
-            Action::Mouse(MouseButton::Back) => formatter.write_str("Back (M4)"),
-            Action::Mouse(MouseButton::Forward) => formatter.write_str("Forward (M5)"),
-            Action::Mouse(MouseButton::Button6) => formatter.write_str("Mouse button 6"),
-            Action::Mouse(MouseButton::Button7) => formatter.write_str("Mouse button 7"),
-            Action::Mouse(MouseButton::Button8) => formatter.write_str("Mouse button 8"),
-            Action::Scroll(ScrollDirection::Up) => formatter.write_str("Scroll up"),
-            Action::Scroll(ScrollDirection::Down) => formatter.write_str("Scroll down"),
-            Action::Scroll(ScrollDirection::Left) => formatter.write_str("Tilt left"),
-            Action::Scroll(ScrollDirection::Right) => formatter.write_str("Tilt right"),
-            Action::DpiUp => formatter.write_str("Next CPI stage"),
-            Action::DpiDown => formatter.write_str("Previous CPI stage"),
-            Action::DpiCycle => formatter.write_str("Cycle CPI stage"),
-            Action::DpiStepUp => formatter.write_str("CPI + step"),
-            Action::DpiStepDown => formatter.write_str("CPI − step"),
-            Action::DpiLock { cpi } => write!(formatter, "Sniper CPI ({cpi})"),
-            Action::ProfileNext => formatter.write_str("Next profile"),
-            Action::ProfilePrev => formatter.write_str("Previous profile"),
-            Action::OnboardSlot { slot } => write!(formatter, "Onboard slot {}", slot + 1),
-            Action::OnboardToggle => formatter.write_str("Toggle onboard mode"),
-            Action::OnboardNext => formatter.write_str("Next onboard slot"),
-            Action::OnboardPrev => formatter.write_str("Previous onboard slot"),
-            Action::ShowPower => formatter.write_str("Show battery level"),
-            Action::Media(key) => formatter.write_str(media_label(key)),
+impl ActionOption {
+    fn from_action(action: Action, macros: &[MacroDef]) -> Self {
+        let label = match action {
+            Action::Disabled => "Disabled".to_owned(),
+            Action::Mouse(MouseButton::Left) => "Left click".to_owned(),
+            Action::Mouse(MouseButton::Right) => "Right click".to_owned(),
+            Action::Mouse(MouseButton::Middle) => "Middle click".to_owned(),
+            Action::Mouse(MouseButton::Back) => "Back (M4)".to_owned(),
+            Action::Mouse(MouseButton::Forward) => "Forward (M5)".to_owned(),
+            Action::Mouse(MouseButton::Button6) => "Mouse button 6".to_owned(),
+            Action::Mouse(MouseButton::Button7) => "Mouse button 7".to_owned(),
+            Action::Mouse(MouseButton::Button8) => "Mouse button 8".to_owned(),
+            Action::Scroll(ScrollDirection::Up) => "Scroll up".to_owned(),
+            Action::Scroll(ScrollDirection::Down) => "Scroll down".to_owned(),
+            Action::Scroll(ScrollDirection::Left) => "Tilt left".to_owned(),
+            Action::Scroll(ScrollDirection::Right) => "Tilt right".to_owned(),
+            Action::DpiUp => "Next CPI stage".to_owned(),
+            Action::DpiDown => "Previous CPI stage".to_owned(),
+            Action::DpiCycle => "Cycle CPI stage".to_owned(),
+            Action::DpiStepUp => "CPI + step".to_owned(),
+            Action::DpiStepDown => "CPI − step".to_owned(),
+            Action::DpiLock { cpi } => format!("Sniper CPI ({cpi})"),
+            Action::ProfileNext => "Next profile".to_owned(),
+            Action::ProfilePrev => "Previous profile".to_owned(),
+            Action::OnboardSlot { slot } => format!("Onboard slot {}", slot + 1),
+            Action::OnboardToggle => "Toggle onboard mode".to_owned(),
+            Action::OnboardNext => "Next onboard slot".to_owned(),
+            Action::OnboardPrev => "Previous onboard slot".to_owned(),
+            Action::ShowPower => "Show battery level".to_owned(),
+            Action::Media(key) => media_label(key).to_owned(),
             Action::Key(combo) => {
                 let mut parts = Vec::new();
                 if combo.modifiers.ctrl {
@@ -185,9 +218,49 @@ impl fmt::Display for ActionOption {
                     parts.push("Win".to_owned());
                 }
                 parts.push(hid_usage_label(combo.usage));
-                formatter.write_str(&parts.join(" + "))
+                parts.join(" + ")
             }
-        }
+            Action::Macro { id } => {
+                if let Some(m) = macros.iter().find(|m| m.id == id) {
+                    format!("Macro: {}", m.name)
+                } else {
+                    format!("Macro #{id}")
+                }
+            }
+        };
+        Self { action, label }
+    }
+}
+
+impl PartialEq for ActionOption {
+    fn eq(&self, other: &Self) -> bool {
+        self.action == other.action
+    }
+}
+
+impl Eq for ActionOption {}
+
+impl fmt::Display for ActionOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.label)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacroTriggerOption(pub MacroTrigger);
+
+impl fmt::Display for MacroTriggerOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacroTargetOption(pub MacroTarget);
+
+impl fmt::Display for MacroTargetOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0.label())
     }
 }
 
@@ -355,6 +428,20 @@ pub enum Message {
     ApplyComboShortcut,
     ApplyMediaKey(MediaOption),
     ResetButtonsDefault,
+    // Macros
+    SelectMacro(u32),
+    NewMacro,
+    DeleteMacro(u32),
+    MacroName(String),
+    MacroTriggerSelect(MacroTriggerOption),
+    ToggleMacroRecord,
+    MacroKeyEvent(Event),
+    AddMacroStep,
+    AddMacroDelay,
+    RemoveMacroStep(usize),
+    SetMacroStepTarget(usize, MacroTargetOption),
+    SetMacroStepDelay(usize, String),
+    SaveMacro,
     DefaultProfile(ProfileOption),
     AutoProfiles(bool),
     LocateAppsBrowse,
@@ -406,6 +493,8 @@ pub struct App {
     copied_notice: bool,
     mock: bool,
     title_icon: svg::Handle,
+    mouse_svg_dark: svg::Handle,
+    mouse_svg_light: svg::Handle,
     last_title_click: Option<Instant>,
     debug_filter: DebugFilter,
     debug_live: bool,
@@ -428,6 +517,12 @@ pub struct App {
     combo_key: u8,
     button_guard_warning: bool,
     target_onboard_slot: u8,
+    // Macro editor state
+    selected_macro_id: Option<u32>,
+    macro_draft: Option<MacroDef>,
+    macro_delay_inputs: Vec<String>,
+    macro_recording: bool,
+    macro_record_last: Option<Instant>,
     // Debounce & flush tracking
     param_dirty: bool,
     sleep_dirty: bool,
@@ -468,6 +563,8 @@ impl App {
             copied_notice: false,
             mock,
             title_icon: svg::Handle::from_memory(APP_SVG_BYTES),
+            mouse_svg_dark: svg::Handle::from_memory(MOUSE_SA_MH01_SVG.as_bytes()),
+            mouse_svg_light: svg::Handle::from_memory(build_light_mouse_svg().into_bytes()),
             last_title_click: None,
             debug_filter: DebugFilter::All,
             debug_live: true,
@@ -489,6 +586,11 @@ impl App {
             combo_key: 0x04,
             button_guard_warning: false,
             target_onboard_slot: 0,
+            selected_macro_id: None,
+            macro_draft: None,
+            macro_delay_inputs: Vec::new(),
+            macro_recording: false,
+            macro_record_last: None,
             param_dirty: false,
             sleep_dirty: false,
             lighting_dirty: false,
@@ -548,6 +650,11 @@ impl App {
                 self.config.accent.g,
                 self.config.accent.b,
             );
+            if self.macro_draft.is_none()
+                && let Some(first) = self.config.macros.first()
+            {
+                self.load_macro_draft(first.clone());
+            }
         }
         match call(&Request::GetState) {
             Ok(Response::State(state)) => {
@@ -581,25 +688,29 @@ impl App {
         }
     }
 
-    fn poll_state(&mut self) {
+    fn poll_state(&mut self) -> Task<Message> {
         if self.debounce_deadline.is_some() {
-            return;
+            return Task::none();
         }
-        if let Ok(Response::State(state)) = call(&Request::GetState)
-            && *state != self.state
-        {
-            let active_changed = state.active_profile != self.state.active_profile;
-            self.state = *state;
-            if self.selected >= self.state.devices.len() {
-                self.selected = 0;
+        if let Ok(Response::State(state)) = call(&Request::GetState) {
+            if state.shutting_down || !state.running {
+                return window::latest().and_then(window::close);
             }
-            self.sync_from_device();
-            if active_changed
-                && let Ok(Response::Profiles { profiles }) = call(&Request::ListProfiles)
-            {
-                self.profiles = profiles;
+            if *state != self.state {
+                let active_changed = state.active_profile != self.state.active_profile;
+                self.state = *state;
+                if self.selected >= self.state.devices.len() {
+                    self.selected = 0;
+                }
+                self.sync_from_device();
+                if active_changed
+                    && let Ok(Response::Profiles { profiles }) = call(&Request::ListProfiles)
+                {
+                    self.profiles = profiles;
+                }
             }
         }
+        Task::none()
     }
 
     fn sync_from_device(&mut self) {
@@ -761,6 +872,9 @@ impl App {
         } else if self.tab == Tab::Debug && self.debug_live {
             subs.push(Subscription::run(debug_400ms_stream));
         }
+        if self.macro_recording && self.tab == Tab::Macros {
+            subs.push(iced::event::listen().map(Message::MacroKeyEvent));
+        }
         Subscription::batch(subs)
     }
 
@@ -823,6 +937,10 @@ impl App {
             Message::Tab(tab) => {
                 self.tab = tab;
                 self.copied_notice = false;
+                if tab != Tab::Macros {
+                    self.macro_recording = false;
+                    self.macro_record_last = None;
+                }
                 self.reload(true);
             }
             Message::Device(index) => {
@@ -853,7 +971,7 @@ impl App {
                     self.save_feedback_until = None;
                 }
             }
-            Message::PollState => self.poll_state(),
+            Message::PollState => return self.poll_state(),
             Message::PollDebug => self.reload_debug_log(),
             Message::SelectDpiStage(idx) => {
                 self.active_stage = idx;
@@ -1015,7 +1133,7 @@ impl App {
                 }
             }
             Message::SetButtonAction(idx, option) => {
-                self.apply_button_edit(idx, option.0);
+                self.apply_button_edit(idx, option.action);
             }
             Message::ToggleComboMod(bit) => {
                 let mut next = self.combo_mods;
@@ -1057,6 +1175,203 @@ impl App {
                         device,
                         buttons: defaults,
                     });
+                }
+            }
+            Message::SelectMacro(id) => {
+                self.macro_recording = false;
+                self.macro_record_last = None;
+                if let Some(found) = self.config.macros.iter().find(|m| m.id == id).cloned() {
+                    self.load_macro_draft(found);
+                }
+            }
+            Message::NewMacro => {
+                self.macro_recording = false;
+                self.macro_record_last = None;
+                let next_id = self
+                    .config
+                    .macros
+                    .iter()
+                    .map(|m| m.id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let draft = MacroDef {
+                    id: next_id,
+                    name: format!("Macro {next_id}"),
+                    trigger: MacroTrigger::OnPress,
+                    steps: vec![
+                        MacroStep::Down {
+                            target: MacroTarget::Mouse(MouseButton::Left),
+                            delay_ms: 0,
+                        },
+                        MacroStep::Delay { ms: 40 },
+                        MacroStep::Up {
+                            target: MacroTarget::Mouse(MouseButton::Left),
+                            delay_ms: 0,
+                        },
+                    ],
+                };
+                self.load_macro_draft(draft);
+            }
+            Message::DeleteMacro(id) => {
+                self.macro_recording = false;
+                self.macro_record_last = None;
+                self.config.macros.retain(|m| m.id != id);
+                if self.selected_macro_id == Some(id) {
+                    if let Some(next) = self.config.macros.first().cloned() {
+                        self.load_macro_draft(next);
+                    } else {
+                        self.selected_macro_id = None;
+                        self.macro_draft = None;
+                        self.macro_delay_inputs.clear();
+                    }
+                }
+                self.persist_config();
+            }
+            Message::MacroName(name) => {
+                if let Some(draft) = self.macro_draft.as_mut() {
+                    draft.name = name;
+                }
+            }
+            Message::MacroTriggerSelect(opt) => {
+                if let Some(draft) = self.macro_draft.as_mut() {
+                    draft.trigger = opt.0;
+                }
+            }
+            Message::ToggleMacroRecord => {
+                if self.macro_draft.is_some() {
+                    self.macro_recording = !self.macro_recording;
+                    self.macro_record_last = None;
+                }
+            }
+            Message::MacroKeyEvent(event) => {
+                if self.macro_recording
+                    && let Event::Keyboard(key_ev) = event
+                {
+                    let (is_down, key) = match key_ev {
+                        keyboard::Event::KeyPressed {
+                            key, repeat: false, ..
+                        } => (true, key),
+                        keyboard::Event::KeyReleased { key, .. } => (false, key),
+                        _ => (false, keyboard::Key::Unidentified),
+                    };
+                    if let Some(usage) = iced_key_to_hid(&key)
+                        && let Some(draft) = self.macro_draft.as_mut()
+                    {
+                        let now = Instant::now();
+                        if let Some(prev) = self.macro_record_last {
+                            let elapsed = now.duration_since(prev).as_millis().min(60_000) as u16;
+                            if elapsed >= 5 && !draft.steps.is_empty() {
+                                draft.steps.push(MacroStep::Delay { ms: elapsed });
+                                self.macro_delay_inputs.push(elapsed.to_string());
+                            }
+                        }
+                        self.macro_record_last = Some(now);
+                        let step = if is_down {
+                            MacroStep::Down {
+                                target: MacroTarget::Key(usage),
+                                delay_ms: 0,
+                            }
+                        } else {
+                            MacroStep::Up {
+                                target: MacroTarget::Key(usage),
+                                delay_ms: 0,
+                            }
+                        };
+                        draft.steps.push(step);
+                        self.macro_delay_inputs.push("0".to_owned());
+                    }
+                }
+            }
+            Message::AddMacroStep => {
+                if let Some(draft) = self.macro_draft.as_mut() {
+                    draft.steps.push(MacroStep::Down {
+                        target: MacroTarget::Mouse(MouseButton::Left),
+                        delay_ms: 0,
+                    });
+                    self.macro_delay_inputs.push("0".to_owned());
+                    draft.steps.push(MacroStep::Up {
+                        target: MacroTarget::Mouse(MouseButton::Left),
+                        delay_ms: 0,
+                    });
+                    self.macro_delay_inputs.push("0".to_owned());
+                }
+            }
+            Message::AddMacroDelay => {
+                if let Some(draft) = self.macro_draft.as_mut() {
+                    draft.steps.push(MacroStep::Delay { ms: 40 });
+                    self.macro_delay_inputs.push("40".to_owned());
+                }
+            }
+            Message::RemoveMacroStep(index) => {
+                if let Some(draft) = self.macro_draft.as_mut()
+                    && index < draft.steps.len()
+                {
+                    draft.steps.remove(index);
+                    if index < self.macro_delay_inputs.len() {
+                        self.macro_delay_inputs.remove(index);
+                    }
+                }
+            }
+            Message::SetMacroStepTarget(index, opt) => {
+                if let Some(draft) = self.macro_draft.as_mut()
+                    && let Some(step) = draft.steps.get_mut(index)
+                {
+                    match step {
+                        MacroStep::Down { target, .. } | MacroStep::Up { target, .. } => {
+                            *target = opt.0;
+                        }
+                        MacroStep::Delay { .. } => {}
+                    }
+                }
+            }
+            Message::SetMacroStepDelay(index, val) => {
+                if let Some(draft) = self.macro_draft.as_mut()
+                    && let Some(step) = draft.steps.get_mut(index)
+                {
+                    if let Some(input) = self.macro_delay_inputs.get_mut(index) {
+                        *input = val.clone();
+                    }
+                    if let Ok(parsed) = val.trim().parse::<u16>() {
+                        let clamped = parsed.min(60_000);
+                        match step {
+                            MacroStep::Down { delay_ms, .. } | MacroStep::Up { delay_ms, .. } => {
+                                *delay_ms = clamped
+                            }
+                            MacroStep::Delay { ms } => *ms = clamped,
+                        }
+                    }
+                }
+            }
+            Message::SaveMacro => {
+                self.macro_recording = false;
+                self.macro_record_last = None;
+                if let Some(mut draft) = self.macro_draft.clone() {
+                    if draft.name.trim().is_empty() {
+                        draft.name = format!("Macro {}", draft.id);
+                    }
+                    if let Some(existing) = self.config.macros.iter_mut().find(|m| m.id == draft.id)
+                    {
+                        *existing = draft.clone();
+                    } else {
+                        self.config.macros.push(draft.clone());
+                    }
+                    self.selected_macro_id = Some(draft.id);
+                    self.macro_draft = Some(draft.clone());
+                    self.persist_config();
+                    if self
+                        .buttons
+                        .buttons
+                        .iter()
+                        .any(|a| matches!(a, Action::Macro { id } if *id == draft.id))
+                        && let Some(device) = self.device_id()
+                    {
+                        self.send(Request::SetButtons {
+                            device,
+                            buttons: self.buttons,
+                        });
+                    }
+                    self.save_feedback_until = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
             Message::Restore => {
@@ -1254,6 +1569,21 @@ impl App {
         Task::none()
     }
 
+    fn load_macro_draft(&mut self, draft: MacroDef) {
+        self.selected_macro_id = Some(draft.id);
+        self.macro_delay_inputs = draft
+            .steps
+            .iter()
+            .map(|step| match step {
+                MacroStep::Down { delay_ms, .. } | MacroStep::Up { delay_ms, .. } => {
+                    delay_ms.to_string()
+                }
+                MacroStep::Delay { ms } => ms.to_string(),
+            })
+            .collect();
+        self.macro_draft = Some(draft);
+    }
+
     fn save_new_profile(&mut self, default_for_device: bool) {
         let Some(device) = self.current_device() else {
             return;
@@ -1432,11 +1762,11 @@ impl App {
                 .collect();
             let selected = options.get(self.selected).cloned();
             dev_col = dev_col.push(
-                pick_list(options, selected, |opt: DeviceOption| {
+                dropdown(tokens, options, selected, |opt: DeviceOption| {
                     Message::Device(opt.index)
                 })
                 .width(Length::Fill)
-                .text_size(11),
+                .text_size(11.0),
             );
         }
 
@@ -2001,14 +2331,15 @@ impl App {
     }
 
     fn buttons_tab(&self, tokens: Tokens) -> Element<'_, Message> {
-        let mut list = column![].spacing(6);
-        let count = usize::from(self.current_caps().buttons.max(7)).min(self.buttons.buttons.len());
+        let caps = self.current_caps();
+        let count = usize::from(caps.buttons.max(7)).min(self.buttons.buttons.len());
+        let selected_idx = self.selected_button.min(count.saturating_sub(1));
         let left_count = self.buttons.buttons[..count]
             .iter()
             .filter(|a| matches!(a, Action::Mouse(MouseButton::Left)))
             .count();
 
-        let base_presets = [
+        let mut base_presets = vec![
             Action::Disabled,
             Action::Mouse(MouseButton::Left),
             Action::Mouse(MouseButton::Right),
@@ -2035,7 +2366,11 @@ impl App {
             Action::Media(MediaKey::VolumeDown),
             Action::Media(MediaKey::PlayPause),
         ];
+        for m in &self.config.macros {
+            base_presets.push(Action::Macro { id: m.id });
+        }
 
+        let mut list = column![].spacing(4);
         for (index, action) in self.buttons.buttons[..count].iter().enumerate() {
             if index > 0 {
                 list = list.push(divider(tokens));
@@ -2045,22 +2380,23 @@ impl App {
 
             let mut options: Vec<ActionOption> = Vec::with_capacity(base_presets.len() + 1);
             if !base_presets.contains(action) {
-                options.push(ActionOption(*action));
+                options.push(ActionOption::from_action(*action, &self.config.macros));
             }
-            for preset in base_presets {
-                options.push(ActionOption(preset));
+            for &preset in &base_presets {
+                options.push(ActionOption::from_action(preset, &self.config.macros));
             }
+            let selected_opt = Some(ActionOption::from_action(*action, &self.config.macros));
 
-            let picker = pick_list(options, Some(ActionOption(*action)), move |opt| {
+            let picker = dropdown(tokens, options, selected_opt, move |opt| {
                 Message::SetButtonAction(index, opt)
             })
-            .text_size(12)
-            .width(Length::Fixed(195.0));
+            .text_size(12.0)
+            .width(Length::Fill);
 
-            let is_selected = self.selected_button == index;
+            let is_selected = selected_idx == index;
             let select_btn = button(
                 text(format!("M{}", index + 1))
-                    .size(12)
+                    .size(11)
                     .font(Font::MONOSPACE)
                     .color(if is_selected {
                         tokens.accent_text
@@ -2093,28 +2429,20 @@ impl App {
                 }
             });
 
-            let mut row_content = row![
-                select_btn,
-                text(ActionOption(*action).to_string())
-                    .size(12)
-                    .color(tokens.text),
-                hspace(),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            let mut row_content = row![select_btn].spacing(6).align_y(Alignment::Center);
             if is_sole_left {
                 row_content = row_content.push(pill_badge(
-                    self.t("label.buttons_primary_lock"),
+                    self.t("buttons.primary"),
+                    tokens.accent_soft,
                     tokens.accent,
-                    tokens.accent_text,
-                    false,
+                    true,
                 ));
             }
             row_content = row_content.push(picker);
             list = list.push(row_content.padding(Padding::from([2, 0])));
         }
 
-        let mut list_body = column![list].spacing(8);
+        let mut list_body = column![list].spacing(6);
         if self.button_guard_warning {
             list_body = list_body.push(
                 container(
@@ -2140,58 +2468,56 @@ impl App {
                 }),
             );
         }
-        list_body = list_body.push(
-            row![
-                text(self.t("label.buttons_live_hint"))
-                    .size(11)
-                    .color(tokens.text_muted),
-                hspace(),
-                neutral_button(
-                    tokens,
-                    self.t("label.buttons_reset"),
-                    11,
-                    [5, 10],
-                    Some(Message::ResetButtonsDefault),
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
 
-        let target_options: Vec<ButtonTargetOption> = (0..count).map(ButtonTargetOption).collect();
-        let selected_target = ButtonTargetOption(self.selected_button.min(count.saturating_sub(1)));
+        let has_map = caps.silhouette != MouseSilhouette::None && !caps.button_hotspots.is_empty();
+        if !has_map {
+            list_body = list_body.push(
+                row![
+                    text(self.t("label.buttons_live_hint"))
+                        .size(11)
+                        .color(tokens.text_muted),
+                    hspace(),
+                    neutral_button(
+                        tokens,
+                        self.t("label.buttons_reset"),
+                        11,
+                        [5, 10],
+                        Some(Message::ResetButtonsDefault),
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
         let key_options: Vec<HidKeyOption> =
             COMMON_HID_KEYS.iter().copied().map(HidKeyOption).collect();
         let media_options: Vec<MediaOption> =
             MediaKey::ALL.iter().copied().map(MediaOption).collect();
 
         let mod_buttons = row![
-            segmented_button(
+            compact_toggle_button(
                 tokens,
                 "Ctrl",
                 self.combo_mods.ctrl,
-                false,
                 Message::ToggleComboMod(0)
             ),
-            segmented_button(
+            compact_toggle_button(
                 tokens,
                 "Shift",
                 self.combo_mods.shift,
-                false,
                 Message::ToggleComboMod(1)
             ),
-            segmented_button(
+            compact_toggle_button(
                 tokens,
                 "Alt",
                 self.combo_mods.alt,
-                false,
                 Message::ToggleComboMod(2)
             ),
-            segmented_button(
+            compact_toggle_button(
                 tokens,
                 "Win",
                 self.combo_mods.gui,
-                false,
                 Message::ToggleComboMod(3)
             ),
         ]
@@ -2199,61 +2525,625 @@ impl App {
 
         let custom_card = column![
             row![
-                text(self.t("label.target_button"))
-                    .size(11)
-                    .color(tokens.text_muted),
-                pick_list(
-                    target_options,
-                    Some(selected_target),
-                    Message::SelectEditButton
-                )
-                .text_size(12)
-                .width(Length::Fixed(72.0)),
                 text(self.t("label.modifiers"))
                     .size(11)
                     .color(tokens.text_muted),
-                mod_buttons,
                 hspace(),
+                mod_buttons,
             ]
             .spacing(8)
             .align_y(Alignment::Center),
             row![
-                text(self.t("label.key")).size(11).color(tokens.text_muted),
-                pick_list(
+                dropdown(
+                    tokens,
                     key_options,
                     Some(HidKeyOption(self.combo_key)),
                     Message::SelectComboKey
                 )
-                .text_size(12)
-                .width(Length::Fixed(130.0)),
+                .text_size(12.0)
+                .width(Length::Fill),
                 accent_button(
                     tokens,
                     self.t("label.apply_shortcut"),
                     12,
-                    [5, 12],
+                    [5, 10],
                     Message::ApplyComboShortcut,
                 ),
-                hspace(),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
                 text(self.t("label.media_key"))
                     .size(11)
                     .color(tokens.text_muted),
-                pick_list(media_options, None::<MediaOption>, Message::ApplyMediaKey)
-                    .placeholder(self.t("label.media_key"))
-                    .text_size(12)
-                    .width(Length::Fixed(165.0)),
+                dropdown(
+                    tokens,
+                    media_options,
+                    None::<MediaOption>,
+                    Message::ApplyMediaKey
+                )
+                .placeholder(self.t("label.media_key"))
+                .text_size(12.0)
+                .width(Length::Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(8);
+        .spacing(7);
 
-        scrollable(
+        let shortcut_title = format!(
+            "{} · M{}",
+            self.t("label.custom_shortcut"),
+            selected_idx + 1
+        );
+        let right_col = scrollable(
             column![
                 card(tokens, self.t("label.buttons"), list_body),
-                card(tokens, self.t("label.custom_shortcut"), custom_card),
+                style::card_with(
+                    tokens,
+                    12,
+                    text(shortcut_title)
+                        .size(12)
+                        .color(tokens.text_muted)
+                        .into(),
+                    custom_card,
+                ),
             ]
             .spacing(10),
         )
+        .height(Length::Fill);
+
+        if has_map {
+            let left_col = self.mouse_map_column(tokens, &caps, count, selected_idx);
+            row![container(left_col).width(Length::Fixed(230.0)), right_col,]
+                .spacing(10)
+                .height(Length::Fill)
+                .into()
+        } else {
+            right_col.into()
+        }
+    }
+
+    fn mouse_map_column(
+        &self,
+        tokens: Tokens,
+        caps: &DeviceCapability,
+        button_count: usize,
+        selected_idx: usize,
+    ) -> Element<'_, Message> {
+        const MAP_W: f32 = 206.0;
+        const SVG_W: f32 = 170.0;
+        const SVG_H: f32 = 255.0;
+        const PAD_X: f32 = (MAP_W - SVG_W) * 0.5;
+
+        let handle = if tokens.is_dark {
+            self.mouse_svg_dark.clone()
+        } else {
+            self.mouse_svg_light.clone()
+        };
+
+        let base_svg = container(
+            svg(handle)
+                .width(Length::Fixed(SVG_W))
+                .height(Length::Fixed(SVG_H)),
+        )
+        .width(Length::Fixed(MAP_W))
+        .height(Length::Fixed(SVG_H))
+        .align_x(iced::alignment::Horizontal::Center);
+
+        let mut layers: Vec<Element<'_, Message>> = vec![base_svg.into()];
+
+        for &(btn_id, nx, ny) in caps.button_hotspots {
+            let idx = btn_id.index();
+            if idx >= button_count {
+                continue;
+            }
+            let cx = PAD_X + nx * SVG_W;
+            let cy = ny * SVG_H;
+            let is_sel = idx == selected_idx;
+
+            let dot_visual = container(
+                container(text(""))
+                    .width(Length::Fixed(10.0))
+                    .height(Length::Fixed(10.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if is_sel {
+                            tokens.accent
+                        } else {
+                            tokens.card_bg
+                        })),
+                        border: Border {
+                            color: if is_sel {
+                                tokens.accent_text
+                            } else {
+                                tokens.text_muted
+                            },
+                            width: 1.5,
+                            radius: border::Radius::from(5.0),
+                        },
+                        ..container::Style::default()
+                    }),
+            )
+            .width(Length::Fixed(20.0))
+            .height(Length::Fixed(20.0))
+            .center_x(Length::Fixed(20.0))
+            .center_y(Length::Fixed(20.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if is_sel {
+                    tokens.accent_soft
+                } else {
+                    Color {
+                        a: 0.55,
+                        ..tokens.window_bg
+                    }
+                })),
+                border: Border {
+                    color: if is_sel { tokens.accent } else { tokens.border },
+                    width: if is_sel { 1.5 } else { 1.0 },
+                    radius: border::Radius::from(10.0),
+                },
+                ..container::Style::default()
+            });
+
+            let dot_btn = button(dot_visual)
+                .padding(0)
+                .on_press(Message::SelectEditButton(ButtonTargetOption(idx)))
+                .style(|_, _| button::Style {
+                    background: None,
+                    ..button::Style::default()
+                });
+
+            layers.push(
+                container(dot_btn)
+                    .padding(Padding {
+                        top: (cy - 10.0).max(0.0),
+                        left: (cx - 10.0).max(0.0),
+                        right: 0.0,
+                        bottom: 0.0,
+                    })
+                    .into(),
+            );
+
+            // Position the M1..M7 pill neatly next to its hotspot without overlapping the ring.
+            let (pill_left, pill_top) = if nx < 0.42 {
+                ((cx - 40.0).max(0.0), (cy - 9.0).max(0.0))
+            } else if nx > 0.58 {
+                ((cx + 12.0).min(MAP_W - 28.0), (cy - 9.0).max(0.0))
+            } else if ny < 0.28 {
+                ((cx - 14.0).max(0.0), (cy - 28.0).max(0.0))
+            } else {
+                ((cx - 14.0).max(0.0), (cy + 12.0).min(SVG_H - 18.0))
+            };
+
+            let pill_btn =
+                button(
+                    container(text(btn_id.label()).size(10).font(Font::MONOSPACE).color(
+                        if is_sel {
+                            tokens.accent_text
+                        } else {
+                            tokens.text
+                        },
+                    ))
+                    .padding(Padding::from([1, 5]))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if is_sel {
+                            tokens.accent
+                        } else {
+                            tokens.control_bg
+                        })),
+                        border: Border {
+                            color: if is_sel { tokens.accent } else { tokens.border },
+                            width: 1.0,
+                            radius: border::Radius::from(5.0),
+                        },
+                        ..container::Style::default()
+                    }),
+                )
+                .padding(0)
+                .on_press(Message::SelectEditButton(ButtonTargetOption(idx)))
+                .style(|_, _| button::Style {
+                    background: None,
+                    ..button::Style::default()
+                });
+
+            layers.push(
+                container(pill_btn)
+                    .padding(Padding {
+                        top: pill_top,
+                        left: pill_left,
+                        right: 0.0,
+                        bottom: 0.0,
+                    })
+                    .into(),
+            );
+        }
+
+        let map_stack = stack(layers)
+            .width(Length::Fixed(MAP_W))
+            .height(Length::Fixed(SVG_H));
+
+        let body = column![
+            map_stack,
+            divider(tokens),
+            column![
+                text(self.t("buttons.map_note"))
+                    .size(10)
+                    .color(tokens.text_muted),
+                container(neutral_button(
+                    tokens,
+                    self.t("label.buttons_reset"),
+                    11,
+                    [5, 14],
+                    Some(Message::ResetButtonsDefault),
+                ))
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center),
+            ]
+            .spacing(6)
+            .align_x(iced::alignment::Horizontal::Center),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center);
+
+        card(tokens, self.t("buttons.device_map"), body)
+    }
+
+    fn macros_tab(&self, tokens: Tokens) -> Element<'_, Message> {
+        let header = row![
+            column![
+                text(self.t("tab.macros")).size(16).color(tokens.text),
+                text(self.t("macros.subtitle"))
+                    .size(11)
+                    .color(tokens.text_muted),
+            ]
+            .spacing(2),
+            hspace(),
+            accent_button(tokens, self.t("macros.new"), 12, [6, 12], Message::NewMacro,),
+        ]
+        .align_y(Alignment::Center);
+
+        let lib_header = row![
+            text(self.t("macros.library"))
+                .size(12)
+                .color(tokens.text_muted),
+            hspace(),
+            pill_badge(
+                self.config.macros.len().to_string(),
+                tokens.control_bg,
+                tokens.text_muted,
+                false,
+            ),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut lib_list = column![].spacing(4);
+        if self.config.macros.is_empty() {
+            lib_list = lib_list.push(
+                container(
+                    text(self.t("macros.empty"))
+                        .size(12)
+                        .color(tokens.text_muted),
+                )
+                .padding(Padding::from([16, 4])),
+            );
+        } else {
+            for (idx, item) in self.config.macros.iter().enumerate() {
+                let is_sel = self.selected_macro_id == Some(item.id);
+                let subline = format!(
+                    "{} · {} {}",
+                    item.trigger.label(),
+                    item.action_count(),
+                    self.t("macros.actions_suffix")
+                );
+                let row_inner = row![
+                    column![
+                        text(item.name.clone()).size(12).color(tokens.text),
+                        text(subline)
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.text_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    text(format!("{:02}", idx + 1))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(tokens.text_muted),
+                ]
+                .align_y(Alignment::Center);
+
+                lib_list = lib_list.push(
+                    button(row_inner)
+                        .width(Length::Fill)
+                        .padding(Padding::from([8, 10]))
+                        .on_press(Message::SelectMacro(item.id))
+                        .style(move |_, status| button::Style {
+                            background: Some(Background::Color(if is_sel {
+                                tokens.accent_soft
+                            } else if matches!(status, button::Status::Hovered) {
+                                tokens.control_hover
+                            } else {
+                                Color::TRANSPARENT
+                            })),
+                            border: Border {
+                                color: if is_sel {
+                                    tokens.accent
+                                } else {
+                                    tokens.divider
+                                },
+                                width: 1.0,
+                                radius: border::Radius::from(7.0),
+                            },
+                            ..button::Style::default()
+                        }),
+                );
+            }
+        }
+
+        let delete_msg = self.selected_macro_id.and_then(|id| {
+            self.config
+                .macros
+                .iter()
+                .any(|m| m.id == id)
+                .then_some(Message::DeleteMacro(id))
+        });
+        let lib_body = column![
+            scrollable(lib_list).height(Length::Fill),
+            divider(tokens),
+            row![
+                text(self.t("macros.foot_note"))
+                    .size(10)
+                    .color(tokens.text_muted),
+                hspace(),
+                neutral_button(tokens, self.t("macros.delete"), 11, [4, 10], delete_msg,),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .height(Length::Fill);
+        let lib_card = container(style::card_with(tokens, 12, lib_header.into(), lib_body))
+            .width(Length::Fixed(225.0))
+            .height(Length::Fill);
+
+        let editor_card: Element<'_, Message> = if let Some(draft) = self.macro_draft.as_ref() {
+            let record_label = if self.macro_recording {
+                self.t("macros.recording")
+            } else {
+                self.t("macros.record")
+            };
+            let record_btn = button(text(record_label).size(11).color(if self.macro_recording {
+                tokens.accent_text
+            } else {
+                tokens.text
+            }))
+            .padding(Padding::from([5, 10]))
+            .on_press(Message::ToggleMacroRecord)
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if self.macro_recording {
+                    tokens.danger
+                } else if matches!(status, button::Status::Hovered) {
+                    tokens.control_hover
+                } else {
+                    tokens.control_bg
+                })),
+                border: Border {
+                    color: if self.macro_recording {
+                        tokens.danger
+                    } else {
+                        tokens.border
+                    },
+                    width: 1.0,
+                    radius: border::Radius::from(7.0),
+                },
+                ..button::Style::default()
+            });
+
+            let editor_header = row![
+                column![
+                    text(draft.name.clone()).size(13).color(tokens.text),
+                    text(draft.trigger.label())
+                        .size(10)
+                        .color(tokens.text_muted),
+                ]
+                .spacing(1),
+                hspace(),
+                record_btn,
+            ]
+            .align_y(Alignment::Center);
+
+            let triggers: Vec<MacroTriggerOption> = MacroTrigger::ALL
+                .iter()
+                .copied()
+                .map(MacroTriggerOption)
+                .collect();
+            let meta_row = row![
+                column![
+                    text(self.t("macros.name"))
+                        .size(10)
+                        .color(tokens.text_muted),
+                    text_input("", &draft.name)
+                        .on_input(Message::MacroName)
+                        .size(12)
+                        .width(Length::Fill),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text(self.t("macros.trigger"))
+                        .size(10)
+                        .color(tokens.text_muted),
+                    dropdown(
+                        tokens,
+                        triggers,
+                        Some(MacroTriggerOption(draft.trigger)),
+                        Message::MacroTriggerSelect,
+                    )
+                    .text_size(12.0)
+                    .width(Length::Fixed(130.0)),
+                ]
+                .spacing(4),
+            ]
+            .spacing(10);
+
+            let target_options = macro_target_options();
+            let mut steps_col = column![].spacing(4);
+            for (idx, step) in draft.steps.iter().enumerate() {
+                let kind_label = match step {
+                    MacroStep::Down { .. } => self.t("macros.step.down"),
+                    MacroStep::Up { .. } => self.t("macros.step.up"),
+                    MacroStep::Delay { .. } => self.t("macros.step.delay"),
+                };
+                let target_widget: Element<'_, Message> = match step {
+                    MacroStep::Down { target, .. } | MacroStep::Up { target, .. } => {
+                        let mut opts = target_options.clone();
+                        let sel = MacroTargetOption(*target);
+                        if !opts.contains(&sel) {
+                            opts.insert(0, sel);
+                        }
+                        dropdown(tokens, opts, Some(sel), move |opt| {
+                            Message::SetMacroStepTarget(idx, opt)
+                        })
+                        .text_size(11.0)
+                        .width(Length::Fill)
+                        .into()
+                    }
+                    MacroStep::Delay { .. } => container(
+                        text("—")
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.text_muted),
+                    )
+                    .padding(Padding::from([5, 8]))
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.control_bg)),
+                        border: Border {
+                            color: tokens.border,
+                            width: 1.0,
+                            radius: border::Radius::from(7.0),
+                        },
+                        ..container::Style::default()
+                    })
+                    .into(),
+                };
+                let delay_str = self
+                    .macro_delay_inputs
+                    .get(idx)
+                    .map(String::as_str)
+                    .unwrap_or("0");
+
+                steps_col = steps_col.push(
+                    row![
+                        text(format!("{:02} · {kind_label}", idx + 1))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.text_muted)
+                            .width(Length::Fixed(110.0)),
+                        target_widget,
+                        text_input("0", delay_str)
+                            .on_input(move |v| Message::SetMacroStepDelay(idx, v))
+                            .size(11)
+                            .width(Length::Fixed(52.0)),
+                        text("ms").size(10).color(tokens.text_muted),
+                        neutral_button(
+                            tokens,
+                            "×",
+                            11,
+                            [4, 7],
+                            Some(Message::RemoveMacroStep(idx)),
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            let actions_hdr = row![
+                text(self.t("macros.actions"))
+                    .size(10)
+                    .color(tokens.text_muted),
+                hspace(),
+                text(format!(
+                    "{} {}",
+                    draft.steps.len(),
+                    self.t("macros.steps_suffix")
+                ))
+                .size(10)
+                .color(tokens.text_muted),
+            ]
+            .align_y(Alignment::Center);
+
+            let editor_body = column![
+                meta_row,
+                divider(tokens),
+                actions_hdr,
+                scrollable(steps_col).height(Length::Fill),
+                row![
+                    neutral_button(
+                        tokens,
+                        self.t("macros.add_step"),
+                        11,
+                        [5, 10],
+                        Some(Message::AddMacroStep),
+                    ),
+                    neutral_button(
+                        tokens,
+                        self.t("macros.add_delay"),
+                        11,
+                        [5, 10],
+                        Some(Message::AddMacroDelay),
+                    ),
+                ]
+                .spacing(6),
+                divider(tokens),
+                row![
+                    text(format!(
+                        "{} {}",
+                        draft.total_duration_ms(),
+                        self.t("macros.total_suffix")
+                    ))
+                    .size(11)
+                    .color(tokens.text_muted),
+                    hspace(),
+                    accent_button(
+                        tokens,
+                        self.t("macros.save"),
+                        12,
+                        [6, 14],
+                        Message::SaveMacro,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8)
+            .height(Length::Fill);
+
+            style::card_with(tokens, 12, editor_header.into(), editor_body)
+        } else {
+            card(
+                tokens,
+                self.t("tab.macros"),
+                container(
+                    text(self.t("macros.select_prompt"))
+                        .size(12)
+                        .color(tokens.text_muted),
+                )
+                .padding(Padding::from([24, 8])),
+            )
+        };
+
+        column![
+            header,
+            row![
+                lib_card,
+                container(editor_card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+            ]
+            .spacing(10)
+            .height(Length::Fill),
+        ]
+        .spacing(10)
         .height(Length::Fill)
         .into()
     }
@@ -2528,9 +3418,14 @@ impl App {
             text(self.t("label.onboard_slot"))
                 .size(11)
                 .color(tokens.text_muted),
-            pick_list(slot_options, selected_slot_opt, Message::SelectOnboardSlot)
-                .text_size(12)
-                .width(Length::Fixed(96.0)),
+            dropdown(
+                tokens,
+                slot_options,
+                selected_slot_opt,
+                Message::SelectOnboardSlot,
+            )
+            .text_size(12.0)
+            .width(Length::Fixed(96.0)),
             with_tooltip(
                 tokens,
                 neutral_button(
@@ -2634,9 +3529,14 @@ impl App {
                 .size(10)
                 .color(tokens.text_muted),
                 hspace(),
-                pick_list(default_options, default_selected, Message::DefaultProfile)
-                    .text_size(11)
-                    .width(Length::Fixed(180.0)),
+                dropdown(
+                    tokens,
+                    default_options,
+                    default_selected,
+                    Message::DefaultProfile,
+                )
+                .text_size(11.0)
+                .width(Length::Fixed(180.0)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -2694,17 +3594,21 @@ impl App {
                             .color(tokens.text_muted),
                     ]
                     .width(Length::Fill),
-                    pick_list(profile_choices.clone(), selected_profile, move |opt| {
-                        Message::SetRuleProfile(rule_id_profile.clone(), opt)
-                    },)
-                    .text_size(11)
+                    dropdown(
+                        tokens,
+                        profile_choices.clone(),
+                        selected_profile,
+                        move |opt| Message::SetRuleProfile(rule_id_profile.clone(), opt),
+                    )
+                    .text_size(11.0)
                     .width(Length::Fixed(115.0)),
-                    pick_list(
+                    dropdown(
+                        tokens,
                         trigger_choices.clone(),
                         Some(TriggerOption(rule.trigger)),
                         move |opt| Message::SetRuleTrigger(rule_id_trigger.clone(), opt),
                     )
-                    .text_size(11)
+                    .text_size(11.0)
                     .width(Length::Fixed(105.0)),
                     with_tooltip(
                         tokens,
@@ -2749,12 +3653,14 @@ impl App {
                 .on_input(Message::RuleName)
                 .size(11)
                 .width(Length::Fixed(120.0)),
-            pick_list(
+            dropdown(
+                tokens,
                 trigger_choices,
                 Some(TriggerOption(self.rule_trigger)),
                 Message::RuleTrigger,
             )
-            .text_size(11),
+            .text_size(11.0)
+            .width(Length::Fixed(108.0)),
             neutral_button(
                 tokens,
                 self.t("label.add_rule"),
@@ -2904,7 +3810,8 @@ impl App {
                 row![
                     text(self.t("label.theme")).size(12).color(tokens.text),
                     hspace(),
-                    pick_list(
+                    dropdown(
+                        tokens,
                         vec![
                             ThemeOption(ThemeChoice::System),
                             ThemeOption(ThemeChoice::Light),
@@ -2913,7 +3820,7 @@ impl App {
                         Some(ThemeOption(self.theme_choice)),
                         Message::Theme,
                     )
-                    .text_size(12)
+                    .text_size(12.0)
                     .width(Length::Fixed(160.0)),
                 ]
                 .align_y(Alignment::Center),
@@ -2928,7 +3835,8 @@ impl App {
                 row![
                     text(self.t("label.language")).size(12).color(tokens.text),
                     hspace(),
-                    pick_list(
+                    dropdown(
+                        tokens,
                         vec![
                             LangOption(Language::System),
                             LangOption(Language::En),
@@ -2937,7 +3845,7 @@ impl App {
                         Some(LangOption(self.config.language)),
                         Message::Language,
                     )
-                    .text_size(12)
+                    .text_size(12.0)
                     .width(Length::Fixed(160.0)),
                 ]
                 .align_y(Alignment::Center),
@@ -3401,6 +4309,7 @@ impl App {
             Tab::Performance => self.performance(tokens),
             Tab::Buttons => self.buttons_tab(tokens),
             Tab::Lighting => self.lighting(tokens),
+            Tab::Macros => self.macros_tab(tokens),
             Tab::Profiles => self.profiles(tokens),
             Tab::Settings => self.settings(tokens),
             Tab::Debug => self.debug_tab(tokens),
@@ -3566,6 +4475,83 @@ fn parse_hex_rgb(raw: &str) -> Option<Rgb> {
     let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
     let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
     Some(Rgb::new(r, g, b))
+}
+
+fn macro_target_options() -> Vec<MacroTargetOption> {
+    let mut out = vec![
+        MacroTargetOption(MacroTarget::Mouse(MouseButton::Left)),
+        MacroTargetOption(MacroTarget::Mouse(MouseButton::Right)),
+        MacroTargetOption(MacroTarget::Mouse(MouseButton::Middle)),
+        MacroTargetOption(MacroTarget::Mouse(MouseButton::Back)),
+        MacroTargetOption(MacroTarget::Mouse(MouseButton::Forward)),
+    ];
+    for &usage in COMMON_HID_KEYS {
+        out.push(MacroTargetOption(MacroTarget::Key(usage)));
+    }
+    out
+}
+
+fn iced_key_to_hid(key: &keyboard::Key) -> Option<u8> {
+    use keyboard::key::Named;
+    match key {
+        keyboard::Key::Named(named) => match named {
+            Named::Enter => Some(0x28),
+            Named::Escape => Some(0x29),
+            Named::Backspace => Some(0x2A),
+            Named::Tab => Some(0x2B),
+            Named::Space => Some(0x2C),
+            Named::CapsLock => Some(0x39),
+            Named::F1 => Some(0x3A),
+            Named::F2 => Some(0x3B),
+            Named::F3 => Some(0x3C),
+            Named::F4 => Some(0x3D),
+            Named::F5 => Some(0x3E),
+            Named::F6 => Some(0x3F),
+            Named::F7 => Some(0x40),
+            Named::F8 => Some(0x41),
+            Named::F9 => Some(0x42),
+            Named::F10 => Some(0x43),
+            Named::F11 => Some(0x44),
+            Named::F12 => Some(0x45),
+            Named::Insert => Some(0x49),
+            Named::Home => Some(0x4A),
+            Named::PageUp => Some(0x4B),
+            Named::Delete => Some(0x4C),
+            Named::End => Some(0x4D),
+            Named::PageDown => Some(0x4E),
+            Named::ArrowRight => Some(0x4F),
+            Named::ArrowLeft => Some(0x50),
+            Named::ArrowDown => Some(0x51),
+            Named::ArrowUp => Some(0x52),
+            Named::Control => Some(0xE0),
+            Named::Shift => Some(0xE1),
+            Named::Alt => Some(0xE2),
+            Named::Super => Some(0xE3),
+            _ => None,
+        },
+        keyboard::Key::Character(ch) => {
+            let b = ch.as_bytes().first().copied()?;
+            match b {
+                b'a'..=b'z' => Some(0x04 + (b - b'a')),
+                b'A'..=b'Z' => Some(0x04 + (b - b'A')),
+                b'1'..=b'9' => Some(0x1E + (b - b'1')),
+                b'0' => Some(0x27),
+                b'-' | b'_' => Some(0x2D),
+                b'=' | b'+' => Some(0x2E),
+                b'[' | b'{' => Some(0x2F),
+                b']' | b'}' => Some(0x30),
+                b'\\' | b'|' => Some(0x31),
+                b';' | b':' => Some(0x33),
+                b'\'' | b'"' => Some(0x34),
+                b'`' | b'~' => Some(0x35),
+                b',' | b'<' => Some(0x36),
+                b'.' | b'>' => Some(0x37),
+                b'/' | b'?' => Some(0x38),
+                _ => None,
+            }
+        }
+        keyboard::Key::Unidentified => None,
+    }
 }
 
 /// Runs the settings window.

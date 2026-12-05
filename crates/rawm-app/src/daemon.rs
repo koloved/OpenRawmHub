@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use rawm_hid::{HidApiTransport, HidTransport, HotplugEvent, HotplugWatcher, MockTransport};
 use rawm_platform::{
     AppPaths, InstanceLock, Tray, TrayCommand, TrayState, WatchEvent, Watcher,
-    focus_existing_window,
+    close_existing_window, focus_existing_window,
 };
 use rawm_profiles::{
     AppConfig, DebugMode, Engine, EngineInput, Lighting, Profile, ProfileStore, SwitchDecision,
 };
 use rawm_protocol::buttons::MouseKeyMap;
+use rawm_protocol::device::{Transport, same_hardware_model};
 use rawm_protocol::mouse::MouseParam;
 
 use crate::cli::Args;
@@ -157,6 +158,26 @@ impl Daemon {
             self.tick();
         }
 
+        // Briefly notify any connected UI over IPC before tearing down.
+        let shutdown_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < shutdown_deadline {
+            let ui_exited = self
+                .ui_child
+                .as_mut()
+                .is_none_or(|c| !matches!(c.try_wait(), Ok(None)));
+            if ui_exited {
+                break;
+            }
+            if let Ok(event) = self.events_rx.recv_timeout(Duration::from_millis(25)) {
+                self.handle(event);
+            }
+        }
+        if let Some(child) = &mut self.ui_child
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill();
+        }
+
         log::info!("daemon stopped");
         Ok(())
     }
@@ -210,31 +231,80 @@ impl Daemon {
     }
 
     fn scan_devices(&mut self) {
-        let devices = match self.transport.enumerate() {
+        let mut devices = match self.transport.enumerate() {
             Ok(devices) => devices,
             Err(error) => {
                 log::warn!("device enumeration failed: {error}");
                 return;
             }
         };
+        // Prefer wired USB endpoints over 2.4G receivers for the same model so a
+        // mouse connected via cable while its dongle stays plugged in appears once.
+        devices.sort_by_key(|info| match info.model().map(|m| m.transport) {
+            Some(Transport::Wired) => 0u8,
+            _ => 1u8,
+        });
         for info in devices {
-            if !info.is_rawm() || !info.is_vendor_collection() || info.model().is_none() {
-                continue;
-            }
-            if self
-                .sessions
-                .iter()
-                .any(|session| session.info.stable_id() == info.stable_id())
-            {
-                continue;
-            }
-            match DeviceSession::open(self.transport.as_mut(), info) {
-                Ok(session) => {
-                    log::info!("connected {}", session.model.name);
-                    self.sessions.push(session);
+            self.open_device_if_preferred(info, false);
+        }
+    }
+
+    fn open_device_if_preferred(
+        &mut self,
+        info: rawm_hid::HidDeviceInfo,
+        apply_profile_on_open: bool,
+    ) {
+        if !info.is_rawm() || !info.is_vendor_collection() {
+            return;
+        }
+        let Some(model) = info.model() else {
+            return;
+        };
+        if self
+            .sessions
+            .iter()
+            .any(|session| session.info.stable_id() == info.stable_id())
+        {
+            return;
+        }
+        if model.transport == Transport::Wireless24G
+            && self.sessions.iter().any(|s| {
+                s.model.transport == Transport::Wired && same_hardware_model(s.model.id, model.id)
+            })
+        {
+            log::debug!(
+                "skipping duplicate 2.4G interface for {} while wired USB is attached",
+                model.name
+            );
+            return;
+        }
+        match DeviceSession::open(self.transport.as_mut(), info) {
+            Ok(mut session) => {
+                if model.transport == Transport::Wired {
+                    let mut carry_battery = None;
+                    let mut carry_charging = false;
+                    self.sessions.retain(|existing| {
+                        let dup_24g = existing.model.transport == Transport::Wireless24G
+                            && same_hardware_model(existing.model.id, model.id);
+                        if dup_24g {
+                            carry_battery = existing.battery_percent;
+                            carry_charging = existing.charging;
+                        }
+                        !dup_24g
+                    });
+                    if session.battery_percent.is_none() {
+                        session.battery_percent = carry_battery;
+                        session.charging = carry_charging;
+                    }
                 }
-                Err(error) => log::warn!("cannot open device: {error}"),
+                let model_id = session.model.id.to_owned();
+                log::info!("connected {}", session.model.name);
+                self.sessions.push(session);
+                if apply_profile_on_open {
+                    self.apply_startup_or_active_profile_to_model(&model_id);
+                }
             }
+            Err(error) => log::warn!("cannot open device: {error}"),
         }
     }
 
@@ -417,19 +487,26 @@ impl Daemon {
         );
         match event {
             HotplugEvent::Arrived(info) => {
-                if info.is_rawm()
-                    && info.model().is_some()
-                    && let Ok(session) = DeviceSession::open(self.transport.as_mut(), info)
-                {
-                    let model_id = session.model.id.to_owned();
-                    self.sessions.push(session);
-                    self.apply_startup_or_active_profile_to_model(&model_id);
-                }
+                self.open_device_if_preferred(info, true);
             }
             HotplugEvent::Removed(info) => {
                 let id = info.stable_id();
+                let prev_ids: Vec<String> =
+                    self.sessions.iter().map(|s| s.info.stable_id()).collect();
                 self.sessions
                     .retain(|session| session.info.stable_id() != id);
+                // If a wired mouse was unplugged while its 2.4G dongle stayed attached,
+                // seamlessly fall back to the 2.4G session and re-apply active profile.
+                self.scan_devices();
+                let new_models: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| !prev_ids.contains(&s.info.stable_id()))
+                    .map(|s| s.model.id.to_owned())
+                    .collect();
+                for model_id in new_models {
+                    self.apply_startup_or_active_profile_to_model(&model_id);
+                }
             }
         }
     }
@@ -437,7 +514,7 @@ impl Daemon {
     fn handle_tray(&mut self, command: TrayCommand) {
         match command {
             TrayCommand::Open => self.open_ui(),
-            TrayCommand::Exit => self.shutdown = true,
+            TrayCommand::Exit => self.begin_shutdown(),
             TrayCommand::TogglePause => {
                 self.config.auto_profiles_paused = !self.config.auto_profiles_paused;
                 self.persist_config();
@@ -515,19 +592,22 @@ impl Daemon {
             }
         }
 
+        let macros = self.config.macros.clone();
         if decision.rule_id.is_none() {
             let baselines = std::mem::take(&mut self.pre_rule_baselines);
             for baseline in baselines {
-                if covered_models.contains(&baseline.model_id) {
+                if covered_models
+                    .iter()
+                    .any(|m| same_hardware_model(m, &baseline.model_id))
+                {
                     continue;
                 }
-                if let Some(session) = self
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.info.stable_id() == baseline.device_id)
-                {
+                if let Some(session) = self.sessions.iter_mut().find(|s| {
+                    s.info.stable_id() == baseline.device_id
+                        || same_hardware_model(s.model.id, &baseline.model_id)
+                }) {
                     let _ = session.write_param(baseline.param);
-                    let _ = session.write_keys(baseline.keys);
+                    let _ = session.write_keys_with_macros(baseline.keys, &macros);
                     let _ = session.write_lighting(baseline.lighting);
                     let _ = session.write_sleep_time(baseline.sleep_time);
                 }
@@ -587,7 +667,7 @@ impl Daemon {
             return;
         };
         if let Ok(profile) = self.store.load(&profile_id)
-            && profile.model_id == model_id
+            && same_hardware_model(&profile.model_id, model_id)
         {
             let _ = self.apply_profile(&profile);
         }
@@ -595,8 +675,9 @@ impl Daemon {
 
     fn apply_profile(&mut self, profile: &Profile) -> bool {
         let mut applied_any = false;
+        let macros = &self.config.macros;
         for session in &mut self.sessions {
-            if session.model.id != profile.model_id {
+            if !same_hardware_model(session.model.id, &profile.model_id) {
                 continue;
             }
             applied_any = true;
@@ -608,7 +689,7 @@ impl Daemon {
                 log::warn!("cannot apply parameters: {error}");
             }
             if let Some(keys) = profile.buttons
-                && let Err(error) = session.write_keys(keys)
+                && let Err(error) = session.write_keys_with_macros(keys, macros)
             {
                 log::warn!("cannot apply buttons: {error}");
             }
@@ -732,7 +813,10 @@ impl Daemon {
                 self.with_session(&device, |session| session.write_lighting(lighting))
             }
             Request::SetButtons { device, buttons } => {
-                self.with_session(&device, |session| session.write_keys(buttons))
+                let macros = self.config.macros.clone();
+                self.with_session(&device, |session| {
+                    session.write_keys_with_macros(buttons, &macros)
+                })
             }
             Request::GetDebugLog => Response::DebugLog {
                 packets: self.packet_log.iter().cloned().collect(),
@@ -742,12 +826,15 @@ impl Daemon {
                 Response::Ok
             }
             Request::SaveToOnboard { device, slot } => {
-                self.with_session(&device, |session| session.save_slot_to_flash(slot))
+                let macros = self.config.macros.clone();
+                self.with_session(&device, |session| {
+                    session.save_slot_to_flash_with_macros(slot, &macros)
+                })
             }
             Request::Restore { device } => self.with_session(&device, |session| session.restore()),
             Request::Reboot { device } => self.with_session(&device, |session| session.reboot()),
             Request::Shutdown => {
-                self.shutdown = true;
+                self.begin_shutdown();
                 Response::Ok
             }
         }
@@ -846,6 +933,13 @@ impl Daemon {
         } else if self.state.tray_error.is_none() {
             self.state.tray_error = Some("system tray initialization failed".to_owned());
         }
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.shutdown = true;
+        self.state.running = false;
+        self.state.shutting_down = true;
+        let _ = close_existing_window("OpenRawmHub");
     }
 
     fn open_ui(&mut self) {

@@ -161,6 +161,21 @@ pub fn find_model_by_id(id: &str) -> Option<&'static DeviceModel> {
     MODELS.iter().find(|model| model.id == id)
 }
 
+/// Strips transport suffixes (`-wired`, `-24g`) to identify a physical model family.
+#[must_use]
+pub fn canonical_model_id(id: &str) -> &str {
+    id.strip_suffix("-wired")
+        .or_else(|| id.strip_suffix("-24g"))
+        .unwrap_or(id)
+}
+
+/// Returns `true` when two model identifiers refer to the same physical hardware
+/// across transports (e.g. `"sa-mh01-wired"` and `"sa-mh01-24g"`).
+#[must_use]
+pub fn same_hardware_model(a: &str, b: &str) -> bool {
+    canonical_model_id(a) == canonical_model_id(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +206,11 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count);
+    }
+
+    #[test]
+    fn same_hardware_model_matches_across_transports() {
+        assert!(same_hardware_model("sa-mh01-wired", "sa-mh01-24g"));
+        assert!(!same_hardware_model("sa-mh01-wired", "ak60"));
     }
 }

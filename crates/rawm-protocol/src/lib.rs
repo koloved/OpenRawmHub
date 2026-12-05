@@ -20,6 +20,7 @@ pub mod error;
 pub mod frame;
 pub mod info;
 pub mod keyboard;
+pub mod macros;
 pub mod mouse;
 pub mod notify;
 pub mod report;

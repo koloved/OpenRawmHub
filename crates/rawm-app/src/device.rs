@@ -155,10 +155,17 @@ impl DeviceSession {
                 {
                     self.apply_notify(&event);
                 }
-                if let Some(info) = self.take_info() {
+                if let Some(info) = self.take_info()
+                    && (info.battery.is_some()
+                        || !self.model.transport.is_wireless() && info.crc.is_some())
+                {
                     self.accept_info(info);
                     return Ok(());
                 }
+            }
+            if let Some(info) = self.take_info() {
+                self.accept_info(info);
+                return Ok(());
             }
         }
         Err(Error::Ipc("device did not answer the query".to_owned()))
@@ -263,8 +270,12 @@ impl DeviceSession {
 
     fn accept_info(&mut self, info: DeviceInfo) {
         self.firmware = info.firmware().map(str::to_owned);
-        self.battery_percent = info.battery_percent();
-        self.charging = info.is_charging();
+        if let Some(pct) = info.battery_percent() {
+            self.battery_percent = Some(pct);
+        }
+        if info.charging.is_some() {
+            self.charging = info.is_charging();
+        }
         self.crc = info.requires_crc();
         self.onboard_index = info.oci.and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
         self.onboard_slots = info
@@ -394,13 +405,17 @@ impl DeviceSession {
         Ok(())
     }
 
-    /// Writes the button map to device RAM using `0x03` reset + `0x16`/`0x18` entries.
+    /// Writes the button map to device RAM using `0x03` reset + `0x16`/`0x18`/`0x05` entries.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Ipc`] if Left Click would become completely unbound,
     /// or [`Error::Hid`] when the write fails.
-    pub fn write_keys(&mut self, keys: MouseKeyMap) -> Result<()> {
+    pub fn write_keys_with_macros(
+        &mut self,
+        keys: MouseKeyMap,
+        macros: &[rawm_protocol::macros::MacroDef],
+    ) -> Result<()> {
         let count = usize::from(self.model.caps.buttons).max(1);
         if !keys.has_left_click(count) {
             return Err(Error::Ipc(
@@ -408,11 +423,22 @@ impl DeviceSession {
             ));
         }
         let cpi_step = self.cpi_step();
-        for frame in keys.to_config_frames(count, cpi_step, true) {
+        for frame in keys.to_config_frames_with_macros(count, cpi_step, true, macros) {
             self.send_frame(&frame)?;
         }
         self.keys = keys;
         Ok(())
+    }
+
+    /// Writes the button map to device RAM using `0x03` reset + `0x16`/`0x18` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ipc`] if Left Click would become completely unbound,
+    /// or [`Error::Hid`] when the write fails.
+    #[allow(dead_code)]
+    pub fn write_keys(&mut self, keys: MouseKeyMap) -> Result<()> {
+        self.write_keys_with_macros(keys, &[])
     }
 
     /// Writes a single button's `0x16`/`0x18` binding to device RAM without `0x03` or `0x34`.
@@ -480,12 +506,16 @@ impl DeviceSession {
     /// Commits RAM parameters and key assignments to an onboard flash slot via `0x34`.
     ///
     /// Uses the vendor transaction sequence:
-    /// `0x03` reset -> `0x34` Start (`0x01 | (slot << 8)`) -> `0x16`/`0x18` entries -> `0x34` Commit (`0x00`).
+    /// `0x03` reset -> `0x34` Start (`0x01 | (slot << 8)`) -> `0x16`/`0x18`/`0x05` entries -> `0x34` Commit (`0x00`).
     ///
     /// # Errors
     ///
     /// Returns [`Error::Hid`] when any frame cannot be sent.
-    pub fn save_slot_to_flash(&mut self, slot: Option<u8>) -> Result<()> {
+    pub fn save_slot_to_flash_with_macros(
+        &mut self,
+        slot: Option<u8>,
+        macros: &[rawm_protocol::macros::MacroDef],
+    ) -> Result<()> {
         let target_slot = slot
             .unwrap_or(self.onboard_index)
             .min(self.onboard_slots.saturating_sub(1));
@@ -494,13 +524,25 @@ impl DeviceSession {
 
         self.send_frame(&Frame::reset_keys())?;
         self.send_frame(&Frame::save_config_start(target_slot))?;
-        for frame in self.keys.to_config_frames(count, cpi_step, false) {
+        for frame in self
+            .keys
+            .to_config_frames_with_macros(count, cpi_step, false, macros)
+        {
             self.send_frame(&frame)?;
         }
         self.send_frame(&Frame::save_config_commit(false))?;
         self.onboard_index = target_slot;
         self.flash_deadline = None;
         Ok(())
+    }
+
+    /// Commits RAM parameters and key assignments to an onboard flash slot via `0x34`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Hid`] when any frame cannot be sent.
+    pub fn save_slot_to_flash(&mut self, slot: Option<u8>) -> Result<()> {
+        self.save_slot_to_flash_with_macros(slot, &[])
     }
 
     /// Sends `SAVE_CONFIG_TO_FDS (0x34)` for the active onboard slot.

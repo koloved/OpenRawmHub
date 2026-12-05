@@ -65,6 +65,8 @@ impl Cmd {
 pub enum CfgId {
     /// Reset active key assignments in RAM prior to uploading a key table.
     Reset = 0x03,
+    /// Multi-step key/mouse macro definition (`0x05`).
+    Macro = 0x05,
     /// Lighting mode and colour.
     Light = 0x12,
     /// DPI, polling rate, LOD, sensor toggles and power settings.
@@ -77,6 +79,8 @@ pub enum CfgId {
     SleepTime = 0x21,
     /// CRC-16 wrapper block.
     Crc = 0x24,
+    /// Macro continuation segment (`0x2B`).
+    MacroAppend = 0x2B,
     /// Firmware channel selector (`RAWM Gaming` / `Standard`).
     GamingChannel = 0x27,
     /// LED brightness.
@@ -103,12 +107,14 @@ impl CfgId {
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
             0x03 => Some(Self::Reset),
+            0x05 => Some(Self::Macro),
             0x12 => Some(Self::Light),
             0x15 => Some(Self::MouseParam),
             0x16 => Some(Self::MouseKey),
             0x18 => Some(Self::MouseFunction),
             0x21 => Some(Self::SleepTime),
             0x24 => Some(Self::Crc),
+            0x2B => Some(Self::MacroAppend),
             0x27 => Some(Self::GamingChannel),
             0x31 => Some(Self::Brightness),
             0x33 => Some(Self::Reboot),
@@ -155,6 +161,8 @@ mod tests {
     fn cfg_round_trip() {
         for cfg in [
             CfgId::Reset,
+            CfgId::Macro,
+            CfgId::MacroAppend,
             CfgId::Light,
             CfgId::MouseParam,
             CfgId::MouseKey,

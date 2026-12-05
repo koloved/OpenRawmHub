@@ -250,6 +250,9 @@ impl MockDeviceState {
                     self.keys.apply_wire_binding(&triggers, action);
                 }
             }
+            CfgId::Macro | CfgId::MacroAppend => {
+                let _ = rawm_protocol::macros::decode_macro_payload(data)?;
+            }
             CfgId::Light => {
                 if let Some(value) = data.first() {
                     self.light_byte = *value;

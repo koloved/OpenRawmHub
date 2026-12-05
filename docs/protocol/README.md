@@ -20,8 +20,8 @@ not exist in 0.1.
 
 | Target | Path | Role |
 |---|---|---|
-| `RAWM HUBv3.0 beta.exe` | `C:\Users\kolov\Downloads\RAWM_HUBv3.0_beta\$PLUGINSDIR\RAWM HUBv3.0 beta.exe` | Primary, latest devices |
-| `RAWMHUB.exe` v1.7.0.2 | `C:\Users\kolov\AppData\Local\Programs\RAWMHUB\RAWMHUB.exe` | Secondary, legacy `SA-MH01` quirks |
+| `RAWM HUBv3.0 beta.exe` | `<vendor-bundle>/$PLUGINSDIR/RAWM HUBv3.0 beta.exe` | Primary, latest devices |
+| `RAWMHUB.exe` v1.7.0.2 | `<local-programs>/RAWMHUB/RAWMHUB.exe` | Secondary, legacy `SA-MH01` quirks |
 
 The analysis of both binaries is recorded in [re-findings.md](re-findings.md).
 

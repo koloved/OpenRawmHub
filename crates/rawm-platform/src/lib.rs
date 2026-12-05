@@ -45,6 +45,12 @@ pub fn focus_existing_window(title: &str) -> bool {
     platform::focus_existing_window(title)
 }
 
+/// Requests an existing window with the given title to close.
+#[must_use]
+pub fn close_existing_window(title: &str) -> bool {
+    platform::close_existing_window(title)
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod platform {
@@ -53,8 +59,8 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, FindWindowW, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
-        SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, TranslateMessage,
+        PostMessageW, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE,
     };
 
     pub(super) fn pump_messages() {
@@ -143,6 +149,18 @@ mod platform {
             true
         }
     }
+
+    pub(super) fn close_existing_window(title: &str) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated.
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -157,6 +175,10 @@ mod platform {
     }
 
     pub(super) fn focus_existing_window(_title: &str) -> bool {
+        false
+    }
+
+    pub(super) fn close_existing_window(_title: &str) -> bool {
         false
     }
 }

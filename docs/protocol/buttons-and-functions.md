@@ -163,7 +163,19 @@ Payload bytes inside `CMD_CONFIG (0x03)`:
 Issuing `CMD_QUERY (0x01)` produces the JSON info payload (`QUERY_RESULT (0x02)` / `NOTIFY 0x0C`) followed asynchronously by a stream of `CMD_NOTIFY (0x0B)` frames with kind `NOTIFY_TYPE_MOUSE_CONFIG (0x14)`:
 
 1. **Stream start:** 1-byte value `[slot]` (`slot != 0xFF`). Clears any cached key table for onboard slot `slot`.
-2. **Entry frames:** Multi-byte values whose first byte is the same configuration type used by `CMD_CONFIG` (`0x16` for key mappings, `0x18` for mouse functions, `0x17` for macros). Each packet updates one button or trigger slot in slot `slot`'s key table (`add_key_info()`).
+2. **Entry frames:** Multi-byte values whose first byte is the same configuration type used by `CMD_CONFIG` (`0x16` for key mappings, `0x18` for mouse functions, `0x05` / `0x2B` for macros). Each packet updates one button or trigger slot in slot `slot`'s key table (`add_key_info()`).
 3. **Stream end:** 1-byte value `[0xFF]`. Indicates all non-default mappings for that slot have been transmitted.
 
 Any button `M1..=M7` not mentioned in the `NOTIFY 0x14` stream is using its factory default assignment (`Left`, `Right`, `Middle`, `Back`, `Forward`, `DPI cycle`, `None`).
+
+---
+
+## 7. Multi-Step Macros (`CFG.MACRO = 0x05`, `CFG.MACRO_APPEND = 0x2B`)
+
+Confirmed against `send_event_config_macro()` and `add_key_info()` in `RAWM HUBv3.0 beta`.
+
+- Trigger modes (`macro_type`): `0x00` On Press, `0x01` On Release, `0x02` Repeat While Held, `0x06` Toggle Repeat.
+- Segment header (`0x05` first chunk, `0x2B` subsequent chunks, max `56` actions per segment):
+  `[cfg_id, key_id_len, ...key_id, macro_type, end_key, count, ...actions, 0x00, flags, toggle_key, seq]` (`seq` sets bit `0x80` when more segments follow).
+- Each key/mouse/media action record (`13` bytes):
+  `x (u16 le), y (u16 le), interval_ms (u16 le), continue_ms (u16 le), style=0x16, kind (0x00 KBD / 0x01 MKEY / 0x04 MEDIA), code (u8), event (0x00 Down / 0x02 Up), keep_ms (u16 le)`.

@@ -39,5 +39,5 @@ winresource = "0.1"
 [dependencies.iced]
 version = "0.14"
 default-features = false
-features = ["tiny-skia", "wayland", "thread-pool", "svg"]
+features = ["tiny-skia", "wayland", "thread-pool", "svg", "advanced"]
 

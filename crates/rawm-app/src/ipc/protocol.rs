@@ -253,6 +253,9 @@ pub struct DaemonState {
     pub mock: bool,
     /// Whether the daemon is running.
     pub running: bool,
+    /// Set to `true` while the daemon is shutting down so open UI windows exit.
+    #[serde(default)]
+    pub shutting_down: bool,
     /// Last tray icon registration status/error, if unavailable.
     #[serde(default)]
     pub tray_error: Option<String>,
@@ -272,6 +275,7 @@ impl Default for DaemonState {
             paused: false,
             mock: false,
             running: true,
+            shutting_down: false,
             tray_error: None,
             build_id: String::new(),
         }

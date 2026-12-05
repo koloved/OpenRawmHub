@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 300" fill="none">
+  <defs>
+    <linearGradient id="body" x1="100" y1="18" x2="100" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2D3340" />
+      <stop offset="48%" stop-color="#1E232D" />
+      <stop offset="100%" stop-color="#12151B" />
+    </linearGradient>
+    <linearGradient id="wheel" x1="100" y1="36" x2="100" y2="90" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E4656" />
+      <stop offset="50%" stop-color="#1C2029" />
+      <stop offset="100%" stop-color="#343B4A" />
+    </linearGradient>
+  </defs>
+
+  <path d="M39 102 C35 103 34 106 34 110 L34 128 C34 131 35 133 39 134 Z" fill="#2A303C" stroke="#475063" stroke-width="1.2" />
+  <path d="M39 139 C35 140 34 143 34 146 L34 164 C34 167 35 170 39 171 Z" fill="#2A303C" stroke="#475063" stroke-width="1.2" />
+
+  <path d="M88 20
+           L45 38 C40 40 38 45 38 51
+           L39 144
+           C39 170 33 190 34 214
+           C35 256 62 282 100 282
+           C138 282 165 256 166 214
+           C167 190 161 170 161 144
+           L162 51 C162 45 160 40 155 38
+           L112 20
+           C108 24 92 24 88 20 Z" fill="url(#body)" stroke="#475063" stroke-width="1.5" stroke-linejoin="round" />
+
+  <path d="M40 134 Q100 146 160 134" stroke="#0C0E13" stroke-width="2" stroke-linecap="round" />
+
+  <line x1="100" y1="98" x2="100" y2="140" stroke="#0C0E13" stroke-width="1.8" />
+
+  <rect x="89" y="26" width="22" height="72" rx="10" fill="#0D1016" stroke="#323846" stroke-width="1.2" />
+
+  <rect x="92.5" y="36" width="15" height="52" rx="6.5" fill="url(#wheel)" stroke="#4E586C" stroke-width="1.2" />
+  <g stroke="#0D1016" stroke-width="1.2" stroke-linecap="round" opacity="0.75">
+    <line x1="95" y1="45" x2="105" y2="45" />
+    <line x1="95" y1="53" x2="105" y2="53" />
+    <line x1="95" y1="61" x2="105" y2="61" />
+    <line x1="95" y1="69" x2="105" y2="69" />
+    <line x1="95" y1="77" x2="105" y2="77" />
+  </g>
+
+  <rect x="93" y="109" width="14" height="17" rx="5" fill="#141820" stroke="#475063" stroke-width="1.2" />
+</svg>
