@@ -25,10 +25,6 @@ fn hspace<'a>() -> Element<'a, Message> {
     iced::widget::Space::new().width(Length::Fill).into()
 }
 
-fn vspace<'a>() -> Element<'a, Message> {
-    iced::widget::Space::new().height(Length::Fill).into()
-}
-
 /// The visible tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -340,7 +336,17 @@ impl App {
         if debug {
             app.debug.push("debug logging enabled".to_owned());
         }
-        app.reload();
+        // The window can open before the daemon has finished scanning HID
+        // interfaces, so retry instead of showing "daemon is not running".
+        for attempt in 0..8 {
+            app.reload();
+            if app.state.running && !app.state.devices.is_empty() {
+                break;
+            }
+            if attempt < 7 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
         app
     }
 
@@ -352,7 +358,7 @@ impl App {
         match call(&Request::GetState) {
             Ok(Response::State(state)) => {
                 self.state = *state;
-                self.status = self.t("status.connected").to_owned();
+                self.status.clear();
                 self.sync_from_device();
             }
             Ok(Response::Error { message }) => self.status = message,
@@ -610,49 +616,15 @@ impl App {
     }
 
     fn header(&self) -> Element<'_, Message> {
-        let title = column![
-            text(self.t("app.title")).size(22),
-            text(self.t("app.subtitle")).size(12),
-        ]
-        .spacing(2);
-
-        let device = self.state.devices.get(self.selected);
-        let battery = device
-            .and_then(|device| device.battery_percent)
-            .map(|percent| format!("{percent}%"))
-            .unwrap_or_else(|| "—".to_owned());
-        let firmware = device
-            .and_then(|device| device.firmware.clone())
-            .unwrap_or_else(|| "—".to_owned());
-
-        let status = text(format!("{battery} · FW {firmware}")).size(12);
-
         let refresh = button(text(self.t("label.refresh")).size(12))
             .on_press(Message::Refresh)
-            .padding(Padding::from([6, 12]));
+            .padding(Padding::from([5, 10]));
 
-        let picker: Element<'_, Message> = if self.state.devices.len() > 1 {
-            let options: Vec<DeviceOption> = self
-                .state
-                .devices
-                .iter()
-                .enumerate()
-                .map(|(index, device)| DeviceOption {
-                    index,
-                    label: device.model_name.clone(),
-                })
-                .collect();
-            let selected = options.get(self.selected).cloned();
-            pick_list(options, selected, |option: DeviceOption| {
-                Message::Device(option.index)
-            })
-            .into()
-        } else {
-            hspace()
-        };
-
-        row![title, hspace(), picker, status, refresh]
-            .spacing(12)
+        // The tabs live in the title bar: the old title block wasted a third of
+        // the window height and pushed the content below the fold. The device
+        // picker moved to the footer so this row cannot overflow.
+        row![self.tabs(), hspace(), refresh]
+            .spacing(10)
             .align_y(Alignment::Center)
             .into()
     }
@@ -751,9 +723,12 @@ impl App {
             .spacing(8),
         );
 
-        let left = column![dpi, tuning].spacing(12);
-        let right = column![polling, lod, toggles].spacing(12);
-        row![left, right].spacing(12).into()
+        // A single column: a two-column row made the content wider than the
+        // window, which then pushed the header and the right column off-screen.
+        column![dpi, polling, lod, toggles, tuning]
+            .spacing(12)
+            .width(Length::Fill)
+            .into()
     }
 
     fn buttons_tab(&self) -> Element<'_, Message> {
@@ -1028,26 +1003,76 @@ impl App {
             Tab::Debug => self.debug_tab(),
         };
 
-        let footer = row![
-            text(self.status.clone()).size(11),
-            hspace(),
-            text(if self.mock {
-                self.t("status.mock")
-            } else {
-                self.t("status.connected")
+        // The right-hand label is derived from the daemon state, never assumed:
+        // it used to say "Connected" while the left-hand message said the
+        // daemon was not running.
+        let connection = if self.mock {
+            self.t("status.mock").to_owned()
+        } else if !self.state.running {
+            self.t("status.disconnected").to_owned()
+        } else if self.state.devices.is_empty() {
+            self.t("device.none").to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                self.t("status.connected"),
+                self.state.devices.len()
+            )
+        };
+
+        let device = self.state.devices.get(self.selected);
+        let battery = device
+            .and_then(|device| device.battery_percent)
+            .map(|percent| format!("{percent}%"))
+            .unwrap_or_else(|| "—".to_owned());
+        let firmware = device
+            .and_then(|device| device.firmware.clone())
+            .unwrap_or_else(|| "—".to_owned());
+        let info = if self.status.is_empty() {
+            format!("{battery} · FW {firmware}")
+        } else {
+            self.status.clone()
+        };
+
+        let picker: Element<'_, Message> = if self.state.devices.len() > 1 {
+            let options: Vec<DeviceOption> = self
+                .state
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(index, device)| DeviceOption {
+                    index,
+                    label: device.model_name.clone(),
+                })
+                .collect();
+            let selected = options.get(self.selected).cloned();
+            pick_list(options, selected, |option: DeviceOption| {
+                Message::Device(option.index)
             })
-            .size(11),
-        ];
+            .text_size(11)
+            .into()
+        } else {
+            hspace()
+        };
+
+        let footer = row![
+            picker,
+            text(info).size(11),
+            hspace(),
+            text(connection).size(11),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
 
         column![
             self.header(),
-            self.tabs(),
-            scrollable(content).height(Length::Fill),
-            vspace(),
+            scrollable(content).width(Length::Fill).height(Length::Fill),
             footer,
         ]
-        .spacing(12)
-        .padding(16)
+        .spacing(10)
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     }
 }
@@ -1169,7 +1194,8 @@ pub fn run(mock: bool, debug: bool) -> crate::Result<()> {
     iced::application(move || App::new(mock, debug), App::update, App::view)
         .title("OpenRawmHub")
         .theme(App::theme)
-        .window_size((760.0, 560.0))
+        .window_size((900.0, 640.0))
+        .centered()
         .run()
         .map_err(|error| crate::Error::Ui(error.to_string()))
 }

@@ -90,9 +90,17 @@ impl Daemon {
             return Ok(());
         };
 
-        self.scan_devices();
-        self.tray = Tray::new().ok();
+        // Bind the IPC endpoint before scanning devices: the launcher and the
+        // UI poll it, and a slow HID scan must not look like a dead daemon.
         self.start_ipc()?;
+        self.tray = match Tray::new() {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                log::warn!("system tray unavailable: {error}");
+                None
+            }
+        };
+        self.scan_devices();
         self.start_hotplug();
         self.restart_watcher();
         self.refresh_state();

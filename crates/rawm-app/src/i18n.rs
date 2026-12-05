@@ -128,7 +128,7 @@ const TABLE: &[Entry] = &[
         "Профиль по умолчанию",
     ),
     ("label.no_rules", "No rules yet", "Правил пока нет"),
-    ("label.coming_v1_1", "Coming in v1.1", "Появится в v1.1"),
+    ("label.coming_v1_1", "Coming in 0.2", "Появится в 0.2"),
     (
         "label.buttons_readonly",
         "Button remapping needs a protocol capture. The current assignments are shown read-only.",

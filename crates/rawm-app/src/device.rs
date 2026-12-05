@@ -19,8 +19,11 @@ use crate::ipc::DeviceSnapshot;
 /// Delay before a manual edit is persisted to flash.
 pub const FLASH_DEBOUNCE: Duration = Duration::from_millis(1200);
 
-/// How long to wait for the device information answer.
-const QUERY_TIMEOUT: Duration = Duration::from_millis(5000);
+/// How long to wait for one device information answer.
+///
+/// Kept short: the daemon scans several interfaces at startup and a slow
+/// timeout there is what made the window feel like it took seconds to open.
+const QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// A connected device.
 pub struct DeviceSession {
