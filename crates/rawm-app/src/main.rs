@@ -66,6 +66,9 @@ fn run(args: Args) -> error::Result<()> {
     if args.write_test {
         return probe::write_test(args.mock, args.pid);
     }
+    if args.remap_test {
+        return probe::remap_test(args.mock, args.pid);
+    }
     match args.mode {
         Mode::Daemon => daemon::Daemon::new(args)?.run(),
         Mode::Ui => ui::run(args.mock, args.debug),
@@ -85,8 +88,23 @@ fn print_status() -> error::Result<()> {
 
 fn launch(args: Args) -> error::Result<()> {
     if ipc::is_running() {
-        let _ = ipc::call(&Request::OpenUi);
-        return Ok(());
+        let same_build = matches!(
+            ipc::call(&Request::GetState),
+            Ok(ipc::Response::State(state)) if state.build_id == env!("OPENRAWMHUB_BUILD_ID")
+        );
+        if same_build {
+            let _ = ipc::call(&Request::OpenUi);
+            return Ok(());
+        }
+        // An older daemon binary is still hanging in background: ask it to shut
+        // down cleanly before starting this build's daemon.
+        let _ = ipc::call(&Request::Shutdown);
+        for _ in 0..25 {
+            if !ipc::is_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
     }
 
     let exe = std::env::current_exe()?;

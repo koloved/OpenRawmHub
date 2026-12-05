@@ -37,13 +37,17 @@ pub struct Watcher {
 impl Watcher {
     /// Starts the platform watcher.
     ///
+    /// `watched_exes` lists executable names/stems targeted by enabled
+    /// `WhileProcessRunning` rules so startup process matching and exit waits
+    /// only track relevant processes.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Watcher`] when the watcher thread cannot be created and
     /// [`Error::Unsupported`] when the platform has no watcher.
-    pub fn spawn() -> Result<Self> {
+    pub fn spawn(watched_exes: Vec<String>) -> Result<Self> {
         let (tx, rx) = channel();
-        let thread = platform::spawn(tx)?;
+        let thread = platform::spawn(tx, watched_exes)?;
         Ok(Self {
             rx,
             _thread: thread,
@@ -80,6 +84,8 @@ fn spawn_thread(
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod platform {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Mutex, OnceLock};
     use std::thread::JoinHandle;
@@ -87,34 +93,93 @@ mod platform {
 
     use rawm_profiles::AppIdentity;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+    use windows_sys::Win32::System::ProcessStatus::EnumProcesses;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, RegisterWaitForSingleObject,
-        WT_EXECUTEONLYONCE,
+        GetCurrentThreadId, GetExitCodeProcess, INFINITE, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
     };
-    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG,
-        TranslateMessage, WINEVENT_OUTOFCONTEXT,
+        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, MSG, PostThreadMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+        WM_QUIT,
     };
 
     use super::{WatchEvent, spawn_thread};
     use crate::error::Result;
 
     static EVENT_SENDER: OnceLock<Mutex<Option<Sender<WatchEvent>>>> = OnceLock::new();
+    static TRACKED_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    static WATCHED_EXES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
 
-    pub(super) fn spawn(tx: Sender<WatchEvent>) -> Result<JoinHandle<()>> {
+    fn normalize_stem(raw: &str) -> String {
+        let file = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase();
+        file.strip_suffix(".exe").unwrap_or(&file).to_owned()
+    }
+
+    fn matches_watched(identity: &AppIdentity) -> bool {
+        let stem = normalize_stem(&identity.exe);
+        if stem.is_empty() {
+            return false;
+        }
+        WATCHED_EXES
+            .get()
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|list| list.iter().any(|item| item == &stem))
+    }
+
+    pub(super) fn spawn(
+        tx: Sender<WatchEvent>,
+        watched_exes: Vec<String>,
+    ) -> Result<JoinHandle<()>> {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Some(pids) = TRACKED_PIDS.get()
+            && let Ok(mut guard) = pids.lock()
+        {
+            guard.clear();
+        }
+        let normalized: Vec<String> = watched_exes
+            .into_iter()
+            .map(|e| normalize_stem(&e))
+            .filter(|e| !e.is_empty())
+            .collect();
+        let store = WATCHED_EXES.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = store.lock() {
+            *guard = normalized;
+        }
         spawn_thread("rawm-watcher", run, tx)
     }
 
     fn run(tx: Sender<WatchEvent>) {
         let sender = EVENT_SENDER.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = sender.lock() {
-            *guard = Some(tx);
+            *guard = Some(tx.clone());
         }
+        let epoch = GENERATION.load(Ordering::Relaxed);
+
+        // One-time initial snapshot so `WhileProcessRunning` rules detect
+        // applications already open before the watcher started, plus the active
+        // foreground window, without any continuous polling.
+        scan_initial_processes(epoch, &tx);
+        // SAFETY: OS returns the current foreground window handle (nullable).
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null()
+            && let Some((identity, pid)) = unsafe { identity_for_window(fg) }
+        {
+            let _ = tx.send(WatchEvent::FocusChanged(Some(identity.clone())));
+            ensure_tracked(pid, epoch, identity, &tx);
+        }
+
         // SAFETY: the hook is installed and removed on this thread, which also
         // runs the message loop that delivers the callbacks.
         unsafe {
+            let tid = GetCurrentThreadId();
             let hook: HWINEVENTHOOK = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
@@ -130,9 +195,56 @@ mod platform {
             }
             let mut message: MSG = std::mem::zeroed();
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                if GENERATION.load(Ordering::Relaxed) != epoch {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                    break;
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            UnhookWinEvent(hook);
+        }
+    }
+
+    fn scan_initial_processes(epoch: u64, tx: &Sender<WatchEvent>) {
+        let mut pids = vec![0u32; 1024];
+        let mut needed = 0u32;
+        // SAFETY: `pids` buffer and `needed` out-pointer are valid.
+        let ok = unsafe {
+            EnumProcesses(
+                pids.as_mut_ptr(),
+                (pids.len() * std::mem::size_of::<u32>()) as u32,
+                &raw mut needed,
+            )
+        };
+        if ok == 0 {
+            return;
+        }
+        let count = (needed as usize / std::mem::size_of::<u32>()).min(pids.len());
+        for &pid in &pids[..count] {
+            if pid <= 4 {
+                continue;
+            }
+            if let Some(identity) = unsafe { identity_for_pid(pid) }
+                && matches_watched(&identity)
+            {
+                ensure_tracked(pid, epoch, identity, tx);
+            }
+        }
+    }
+
+    fn ensure_tracked(pid: u32, epoch: u64, identity: AppIdentity, tx: &Sender<WatchEvent>) {
+        if !matches_watched(&identity) {
+            return;
+        }
+        let set = TRACKED_PIDS.get_or_init(|| Mutex::new(HashSet::new()));
+        let inserted = set
+            .lock()
+            .map(|mut guard| guard.insert(pid))
+            .unwrap_or(false);
+        if inserted {
+            let _ = tx.send(WatchEvent::ProcessStarted(identity.clone()));
+            track_process(pid, epoch, identity, tx);
         }
     }
 
@@ -156,10 +268,11 @@ mod platform {
         let Some(tx) = guard.as_ref() else {
             return;
         };
+        let epoch = GENERATION.load(Ordering::Relaxed);
         match resolved {
             Some((identity, pid)) => {
                 let _ = tx.send(WatchEvent::FocusChanged(Some(identity.clone())));
-                track_process(pid, identity, tx);
+                ensure_tracked(pid, epoch, identity, tx);
             }
             None => {
                 let _ = tx.send(WatchEvent::FocusChanged(None));
@@ -179,6 +292,10 @@ mod platform {
         if pid == 0 {
             return None;
         }
+        unsafe { identity_for_pid(pid) }.map(|identity| (identity, pid))
+    }
+
+    unsafe fn identity_for_pid(pid: u32) -> Option<AppIdentity> {
         // SAFETY: the handle is closed before returning.
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -193,16 +310,19 @@ mod platform {
                 return None;
             }
             let path = String::from_utf16_lossy(&buffer[..size as usize]);
-            Some((AppIdentity::from_exe(path), pid))
+            Some(AppIdentity::from_exe(path))
         }
     }
 
     struct ExitContext {
+        pid: u32,
+        epoch: u64,
+        process_handle: usize,
         identity: AppIdentity,
         sender: Sender<WatchEvent>,
     }
 
-    fn track_process(pid: u32, identity: AppIdentity, sender: &Sender<WatchEvent>) {
+    fn track_process(pid: u32, epoch: u64, identity: AppIdentity, sender: &Sender<WatchEvent>) {
         // SAFETY: the process handle is closed by the wait callback or the
         // elevated-process fallback thread.
         unsafe {
@@ -225,6 +345,10 @@ mod platform {
                         let handle = raw_handle as HANDLE;
                         loop {
                             std::thread::sleep(Duration::from_secs(1));
+                            if GENERATION.load(Ordering::Relaxed) != epoch {
+                                CloseHandle(handle);
+                                return;
+                            }
                             let mut code = 0u32;
                             let ok = GetExitCodeProcess(handle, &raw mut code);
                             if ok == 0 || code != STILL_ACTIVE {
@@ -232,11 +356,21 @@ mod platform {
                             }
                         }
                         CloseHandle(handle);
-                        let _ = tx.send(WatchEvent::ProcessExited(identity));
+                        if GENERATION.load(Ordering::Relaxed) == epoch {
+                            if let Some(set) = TRACKED_PIDS.get()
+                                && let Ok(mut guard) = set.lock()
+                            {
+                                guard.remove(&pid);
+                            }
+                            let _ = tx.send(WatchEvent::ProcessExited(identity));
+                        }
                     });
                 return;
             }
             let context = Box::new(ExitContext {
+                pid,
+                epoch,
+                process_handle: process as usize,
                 identity,
                 sender: sender.clone(),
             });
@@ -264,9 +398,19 @@ mod platform {
         // SAFETY: the pointer was produced by `Box::into_raw` in
         // `track_process` and is reclaimed exactly once here.
         let context = unsafe { Box::from_raw(context.cast::<ExitContext>()) };
-        let _ = context
-            .sender
-            .send(WatchEvent::ProcessExited(context.identity));
+        unsafe {
+            CloseHandle(context.process_handle as HANDLE);
+        }
+        if GENERATION.load(Ordering::Relaxed) == context.epoch {
+            if let Some(set) = TRACKED_PIDS.get()
+                && let Ok(mut guard) = set.lock()
+            {
+                guard.remove(&context.pid);
+            }
+            let _ = context
+                .sender
+                .send(WatchEvent::ProcessExited(context.identity));
+        }
     }
 
     #[allow(dead_code)]
@@ -287,7 +431,10 @@ mod platform {
 
     const INTERVAL: Duration = Duration::from_secs(2);
 
-    pub(super) fn spawn(tx: Sender<WatchEvent>) -> Result<JoinHandle<()>> {
+    pub(super) fn spawn(
+        tx: Sender<WatchEvent>,
+        _watched_exes: Vec<String>,
+    ) -> Result<JoinHandle<()>> {
         spawn_thread("rawm-watcher", run, tx)
     }
 
@@ -336,7 +483,10 @@ mod platform {
     use super::WatchEvent;
     use crate::error::{Error, Result};
 
-    pub(super) fn spawn(_tx: Sender<WatchEvent>) -> Result<JoinHandle<()>> {
+    pub(super) fn spawn(
+        _tx: Sender<WatchEvent>,
+        _watched_exes: Vec<String>,
+    ) -> Result<JoinHandle<()>> {
         Err(Error::Unsupported(
             "auto-profile watchers are not implemented on this platform in v1",
         ))

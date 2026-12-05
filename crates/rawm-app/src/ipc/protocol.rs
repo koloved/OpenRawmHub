@@ -125,6 +125,9 @@ pub enum Request {
     SaveToOnboard {
         /// Device identifier.
         device: String,
+        /// Optional zero-based target onboard slot (defaults to active slot).
+        #[serde(default)]
+        slot: Option<u8>,
     },
     /// Factory-restore a device.
     Restore {
@@ -154,11 +157,17 @@ pub enum Response {
     /// The current daemon state.
     State(Box<DaemonState>),
     /// The stored profiles.
-    Profiles(Vec<Profile>),
+    Profiles {
+        /// Saved profiles sorted by name.
+        profiles: Vec<Profile>,
+    },
     /// The current configuration.
     Config(Box<AppConfig>),
-    /// Recent HID packets.
-    DebugLog(Vec<PacketLogEntry>),
+    /// Recent HID packets and developer diagnostic entries.
+    DebugLog {
+        /// Captured packets and trace records.
+        packets: Vec<PacketLogEntry>,
+    },
 }
 
 /// A snapshot of one connected device.
@@ -190,6 +199,12 @@ pub struct DeviceSnapshot {
     pub polling_rate: u16,
     /// Active onboard slot.
     pub onboard_index: u8,
+    /// Total onboard slots reported by the device.
+    #[serde(default = "default_onboard_slots")]
+    pub onboard_slots: u8,
+    /// Per-slot onboard status bitmasks (`0x80` cycle enable, `0x07` LED colour).
+    #[serde(default)]
+    pub onboard_status: Vec<u8>,
     /// Whether the device is currently reachable.
     pub connected: bool,
     /// Full mouse parameter block.
@@ -213,6 +228,10 @@ const fn default_sleep() -> u16 {
     300
 }
 
+const fn default_onboard_slots() -> u8 {
+    1
+}
+
 /// The daemon state reported to the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonState {
@@ -234,6 +253,12 @@ pub struct DaemonState {
     pub mock: bool,
     /// Whether the daemon is running.
     pub running: bool,
+    /// Last tray icon registration status/error, if unavailable.
+    #[serde(default)]
+    pub tray_error: Option<String>,
+    /// Binary build identifier so newer launches replace stale background daemons.
+    #[serde(default)]
+    pub build_id: String,
 }
 
 impl Default for DaemonState {
@@ -247,6 +272,8 @@ impl Default for DaemonState {
             paused: false,
             mock: false,
             running: true,
+            tray_error: None,
+            build_id: String::new(),
         }
     }
 }
@@ -288,10 +315,31 @@ mod tests {
 
     #[test]
     fn responses_round_trip() {
-        let response = Response::State(Box::default());
-        let json = serde_json::to_string(&response).expect("serialize");
-        let decoded: Response = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(decoded, response);
+        let responses = [
+            Response::Ok,
+            Response::Error {
+                message: "boom".to_owned(),
+            },
+            Response::State(Box::default()),
+            Response::Config(Box::default()),
+            Response::Profiles {
+                profiles: vec![Profile::new("default", "Default", "sa-mh01-24g")],
+            },
+            Response::DebugLog {
+                packets: vec![PacketLogEntry {
+                    unix_ms: 1_700_000_000_000,
+                    direction: PacketDirection::Tx,
+                    device: "SA-MH01".to_owned(),
+                    summary: "QUERY".to_owned(),
+                    hex: "51 00".to_owned(),
+                }],
+            },
+        ];
+        for response in responses {
+            let json = serde_json::to_string(&response).expect("serialize");
+            let decoded: Response = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded, response);
+        }
     }
 
     #[test]

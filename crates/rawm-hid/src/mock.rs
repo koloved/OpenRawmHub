@@ -7,9 +7,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use rawm_protocol::buttons::MouseKeyMap;
+use rawm_protocol::buttons::{MouseKeyMap, decode_key_config_payload};
 use rawm_protocol::cmd::{CfgId, Cmd};
-use rawm_protocol::device::{DeviceModel, MODELS, Transport};
+use rawm_protocol::device::{DeviceKind, DeviceModel, MODELS, Transport};
 use rawm_protocol::frame::{Frame, Reassembler, chunk_reports};
 use rawm_protocol::info::DeviceInfo;
 use rawm_protocol::keyboard::{FirmwareVersion, HsFrame};
@@ -39,7 +39,13 @@ pub struct MockDeviceState {
     pub rssi: u8,
     /// Active onboard slot.
     pub onboard_index: u8,
-    /// Number of `SAVE_CONFIG_TO_FDS` actions received.
+    /// Per-slot stored keymaps when `0x34` Start/Commit writes to flash.
+    pub flash_slots: [MouseKeyMap; 4],
+    /// Pending `0x34` flash transaction slot, if started.
+    pub flash_tx_slot: Option<u8>,
+    /// Whether `info_json` advertises `crc: 1` and verifies `0x24` wrappers.
+    pub crc_required: bool,
+    /// Number of `SAVE_CONFIG_TO_FDS` commits received.
     pub flash_writes: u32,
     /// Number of `CONFIG` writes received.
     pub ram_writes: u32,
@@ -70,6 +76,9 @@ impl MockDeviceState {
             charging: false,
             rssi: 0xD8,
             onboard_index: 0,
+            flash_slots: [MouseKeyMap::default(); 4],
+            flash_tx_slot: None,
+            crc_required: false,
             flash_writes: 0,
             ram_writes: 0,
             light_byte: 0,
@@ -115,10 +124,18 @@ impl MockDeviceState {
     }
 
     fn handle_frame(&mut self, frame: Frame) -> Result<()> {
+        let frame = if frame.cmd == Cmd::Config && frame.cfg_id() == Some(CfgId::Crc) {
+            Frame::unwrap_crc_payload(&frame.payload[1..])?
+        } else {
+            frame
+        };
         match frame.cmd {
             Cmd::Query => {
                 let text = self.info_json();
                 self.respond(Cmd::QueryResult, text.into_bytes());
+                if self.model.kind == DeviceKind::Mouse {
+                    self.push_mouse_config_stream();
+                }
             }
             Cmd::Config => {
                 if let Some(cfg) = frame.cfg_id() {
@@ -132,14 +149,26 @@ impl MockDeviceState {
             }
             Cmd::Action => {
                 if let Some(cfg) = frame.cfg_id() {
-                    self.apply_action(cfg);
                     self.respond(Cmd::Action, vec![cfg.as_u8()]);
+                    self.apply_action(cfg, &frame.payload[1..]);
                 }
             }
             Cmd::Ping => self.respond(Cmd::Ping, Vec::new()),
             Cmd::QueryResult | Cmd::Notify | Cmd::Other(_) => {}
         }
         Ok(())
+    }
+
+    fn push_mouse_config_stream(&mut self) {
+        let slot = self.onboard_index;
+        self.push_notify(&NotifyEvent::MouseConfigStart { slot });
+        let count = usize::from(self.model.caps.buttons).min(rawm_protocol::buttons::MAX_BUTTONS);
+        for key_frame in self.keys.to_config_frames(count, 50, false) {
+            if let Ok(raw_frame) = key_frame.encode() {
+                self.push_notify(&NotifyEvent::MouseConfigEntry { raw_frame });
+            }
+        }
+        self.push_notify(&NotifyEvent::MouseConfigEnd);
     }
 
     fn respond(&mut self, cmd: Cmd, payload: Vec<u8>) {
@@ -206,7 +235,7 @@ impl MockDeviceState {
             atp: Some(u32::from(self.param.auto_tx_power)),
             sst: Some("PAW3395".to_owned()),
             ob: Some(u32::from(self.param.onboard)),
-            crc: Some(0),
+            crc: Some(u32::from(self.crc_required)),
             ..DeviceInfo::default()
         };
         serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_owned())
@@ -214,8 +243,13 @@ impl MockDeviceState {
 
     fn apply_config(&mut self, cfg: CfgId, data: &[u8]) -> Result<()> {
         match cfg {
+            CfgId::Reset => self.keys = MouseKeyMap::default(),
             CfgId::MouseParam => self.param = MouseParam::from_bytes(data)?,
-            CfgId::MouseKey => self.keys = MouseKeyMap::from_bytes(data)?,
+            CfgId::MouseKey | CfgId::MouseFunction => {
+                if let Some((triggers, action)) = decode_key_config_payload(cfg, data, 50)? {
+                    self.keys.apply_wire_binding(&triggers, action);
+                }
+            }
             CfgId::Light => {
                 if let Some(value) = data.first() {
                     self.light_byte = *value;
@@ -236,9 +270,31 @@ impl MockDeviceState {
         Ok(())
     }
 
-    fn apply_action(&mut self, cfg: CfgId) {
+    fn apply_action(&mut self, cfg: CfgId, data: &[u8]) {
         match cfg {
-            CfgId::SaveConfigToFds => self.flash_writes += 1,
+            CfgId::SaveConfigToFds => {
+                let value = if data.len() >= 4 {
+                    u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+                } else {
+                    0
+                };
+                let op = (value & 0xFF) as u8;
+                let arg = ((value >> 8) & 0xFF) as u8;
+                if op == 1 {
+                    self.flash_tx_slot = Some(arg);
+                } else {
+                    let slot = self.flash_tx_slot.take().unwrap_or(self.onboard_index);
+                    if let Some(target) = self.flash_slots.get_mut(usize::from(slot)) {
+                        *target = self.keys;
+                    }
+                    self.flash_writes += 1;
+                    if arg == 0 {
+                        self.onboard_index = slot;
+                        self.push_notify(&NotifyEvent::OnboardIndex(slot));
+                        self.push_mouse_config_stream();
+                    }
+                }
+            }
             CfgId::Restore => {
                 self.param = MouseParam::default();
                 self.keys = MouseKeyMap::default();
@@ -273,7 +329,19 @@ fn encode_notify(event: &NotifyEvent) -> Vec<u8> {
             vec![notify::NOTIFY_BATTERY, *percent, u8::from(*charging)]
         }
         NotifyEvent::Rssi(value) => vec![notify::NOTIFY_RSSI, *value],
+        NotifyEvent::MouseConfigStart { slot } => vec![notify::NOTIFY_MOUSE_CONFIG, *slot],
+        NotifyEvent::MouseConfigEntry { raw_frame } => {
+            let mut payload = vec![notify::NOTIFY_MOUSE_CONFIG];
+            payload.extend_from_slice(raw_frame);
+            payload
+        }
+        NotifyEvent::MouseConfigEnd => vec![notify::NOTIFY_MOUSE_CONFIG, 0xFF],
         NotifyEvent::OnboardIndex(index) => vec![notify::NOTIFY_ONBOARD_INDEX, *index],
+        NotifyEvent::OnboardStatus(bytes) => {
+            let mut payload = vec![notify::NOTIFY_ONBOARD_STATUS];
+            payload.extend_from_slice(bytes);
+            payload
+        }
         NotifyEvent::Other { kind, data } => {
             let mut payload = vec![*kind];
             payload.extend_from_slice(data);
@@ -567,6 +635,73 @@ mod tests {
                 patch: 0
             })
         );
+    }
+
+    #[test]
+    fn mouse_key_0x16_and_function_0x18_with_crc_and_fds_commit() {
+        use rawm_protocol::buttons::{Action, MouseButton};
+
+        let (transport, mut device) = open_mock("sa-mh01-wired");
+        {
+            let state = transport.state("mock://sa-mh01-wired").expect("state");
+            state.lock().expect("lock").crc_required = true;
+        }
+        // Send CRC-wrapped 0x03 Reset + 0x16 Middle on M6 + 0x18 NextCpi on M7 + 0x34 Start/Commit for slot 1.
+        let mut target = MouseKeyMap::default();
+        target.buttons[5] = Action::Mouse(MouseButton::Middle);
+        target.buttons[6] = Action::DpiUp;
+
+        let mut frames = vec![Frame::reset_keys(), Frame::save_config_start(1)];
+        frames.extend(target.to_config_frames(7, 50, false));
+        frames.push(Frame::save_config_commit(false));
+
+        for frame in &frames {
+            let body = frame.wrap_crc().expect("wrap");
+            for report in chunk_reports(&body, None, 64) {
+                device.write_report(&report).expect("write");
+            }
+        }
+        // Drain responses and verify Notify 0x14 + Notify 0x22.
+        let mut reassembler = Reassembler::new();
+        let mut decoded_keys = MouseKeyMap::default();
+        let mut seen_onboard = None;
+        let mut seen_end = false;
+        let mut buf = [0u8; 64];
+        while let Ok(len) = device.read_report(&mut buf, 10) {
+            if len == 0 {
+                break;
+            }
+            if let Inbound::Chunk { data, .. } = parse_report(&buf[..len]) {
+                reassembler.push(data);
+            }
+            while let Some(frame) = reassembler.next_frame() {
+                if frame.cmd == Cmd::Notify
+                    && let Ok(event) = notify::parse(&frame.payload)
+                {
+                    match event {
+                        NotifyEvent::OnboardIndex(slot) => seen_onboard = Some(slot),
+                        NotifyEvent::MouseConfigEntry { raw_frame } => {
+                            if let Ok(Some((t, a))) =
+                                rawm_protocol::buttons::decode_notify_entry(&raw_frame, 50)
+                            {
+                                decoded_keys.apply_wire_binding(&t, a);
+                            }
+                        }
+                        NotifyEvent::MouseConfigEnd => seen_end = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let state = transport.state("mock://sa-mh01-wired").expect("state");
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.flash_writes, 1);
+        assert_eq!(guard.onboard_index, 1);
+        assert_eq!(guard.flash_slots[1].buttons[..7], target.buttons[..7]);
+        assert_eq!(seen_onboard, Some(1));
+        assert!(seen_end);
+        assert_eq!(decoded_keys.buttons[..7], target.buttons[..7]);
     }
 
     #[test]

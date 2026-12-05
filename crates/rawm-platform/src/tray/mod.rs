@@ -115,6 +115,18 @@ impl Tray {
         })
     }
 
+    /// Returns `true` when the tray icon is registered with the OS shell.
+    #[must_use]
+    pub fn is_registered(&self) -> bool {
+        self.inner.is_added()
+    }
+
+    /// Returns the last OS error if tray registration failed.
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.last_error()
+    }
+
     /// Updates the tray tooltip, icon indicator, and menu state when changed,
     /// or retries registration every 2 seconds if the shell was not ready yet.
     pub fn update(&mut self, state: &TrayState) {
@@ -155,8 +167,8 @@ mod platform {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-        NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -180,6 +192,7 @@ mod platform {
         taskbar_msg: u32,
         hicon: HICON,
         added: bool,
+        last_error: Option<String>,
     }
 
     // SAFETY: `hicon` is only accessed on the daemon main thread inside `Inner`
@@ -221,20 +234,21 @@ mod platform {
                 taskbar_msg,
                 hicon,
                 added: false,
+                last_error: None,
             }));
             let raw_ctx = Arc::into_raw(Arc::clone(&shared)).cast_mut();
 
             // A message-only window does NOT receive broadcast `TaskbarCreated`
-            // messages; a top-level zero-size window with `WS_EX_TOOLWINDOW` does.
+            // messages; a top-level zero-size popup window with `WS_EX_TOOLWINDOW` does.
             let hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW,
+                    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
                     class_name.as_ptr(),
                     wide("OpenRawmHubTray").as_ptr(),
+                    WS_OVERLAPPED,
+                    CW_USEDEFAULT,
                     0,
-                    0,
-                    0,
-                    0,
+                    CW_USEDEFAULT,
                     0,
                     ptr::null_mut(),
                     ptr::null_mut(),
@@ -262,12 +276,16 @@ mod platform {
             if added {
                 if let Ok(mut guard) = shared.lock() {
                     guard.added = true;
+                    guard.last_error = None;
                 }
             } else {
+                let err = std::io::Error::last_os_error().to_string();
                 log::warn!(
-                    "Shell_NotifyIconW(NIM_ADD) failed ({}); will retry on TaskbarCreated/update",
-                    std::io::Error::last_os_error()
+                    "Shell_NotifyIconW(NIM_ADD) failed ({err}); will retry on TaskbarCreated/update"
                 );
+                if let Ok(mut guard) = shared.lock() {
+                    guard.last_error = Some(err);
+                }
             }
 
             Ok(Self {
@@ -279,6 +297,10 @@ mod platform {
 
         pub(super) fn is_added(&self) -> bool {
             self.shared.lock().is_ok_and(|g| g.added)
+        }
+
+        pub(super) fn last_error(&self) -> Option<String> {
+            self.shared.lock().ok().and_then(|g| g.last_error.clone())
         }
 
         pub(super) fn update(&self, state: &TrayState) {
@@ -299,11 +321,19 @@ mod platform {
             } else {
                 add_tray_icon(self.hwnd, new_icon, &tooltip)
             };
-            if ok && let Ok(mut guard) = self.shared.lock() {
-                if !was_added {
-                    log::info!("system tray icon registered");
+            if ok {
+                if let Ok(mut guard) = self.shared.lock() {
+                    if !was_added {
+                        log::info!("system tray icon registered");
+                    }
+                    guard.added = true;
+                    guard.last_error = None;
                 }
-                guard.added = true;
+            } else {
+                let err = std::io::Error::last_os_error().to_string();
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.last_error = Some(err);
+                }
             }
             if !old_icon.is_null() {
                 unsafe {
@@ -362,12 +392,7 @@ mod platform {
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = hicon;
             copy_tip(&mut nid.szTip, tooltip);
-            if Shell_NotifyIconW(NIM_ADD, &raw const nid) == 0 {
-                return false;
-            }
-            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &raw const nid);
-            true
+            Shell_NotifyIconW(NIM_ADD, &raw const nid) != 0
         }
     }
 
@@ -564,7 +589,7 @@ mod platform {
         if msg == WM_TRAY {
             let event = (lparam as usize & 0xFFFF) as u32;
             match event {
-                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => {
+                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => {
                     if let Ok(mut g) = shared.lock() {
                         g.commands.push_back(TrayCommand::Open);
                     }
@@ -909,6 +934,10 @@ mod platform {
             true
         }
 
+        pub(super) fn last_error(&self) -> Option<String> {
+            None
+        }
+
         pub(super) fn update(&self, state: &TrayState) {
             if let Ok(mut g) = self.state.lock() {
                 *g = state.clone();
@@ -972,6 +1001,10 @@ mod platform {
 
         pub(super) fn is_added(&self) -> bool {
             true
+        }
+
+        pub(super) fn last_error(&self) -> Option<String> {
+            None
         }
 
         pub(super) fn update(&self, state: &TrayState) {

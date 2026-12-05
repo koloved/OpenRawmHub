@@ -106,6 +106,7 @@ impl Daemon {
             events_rx,
             state: DaemonState {
                 mock: args.mock,
+                build_id: env!("OPENRAWMHUB_BUILD_ID").to_owned(),
                 ..DaemonState::default()
             },
             shutdown: false,
@@ -135,6 +136,7 @@ impl Daemon {
         };
         self.refresh_profiles_cache();
         self.scan_devices();
+        self.apply_default_profile_if_idle();
         self.drain_packet_logs();
         self.start_hotplug();
         self.restart_watcher();
@@ -181,7 +183,18 @@ impl Daemon {
         if !self.config.engine_active() {
             return;
         }
-        match Watcher::spawn() {
+        let watched_exes: Vec<String> = self
+            .config
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.enabled
+                    && rule.trigger == rawm_profiles::TriggerMode::WhileProcessRunning
+                    && !rule.app.exe.is_empty()
+            })
+            .map(|rule| rule.app.exe.clone())
+            .collect();
+        match Watcher::spawn(watched_exes) {
             Ok(watcher) => self.watcher = Some(watcher),
             Err(error) => log::warn!("auto-profile watcher unavailable: {error}"),
         }
@@ -408,7 +421,9 @@ impl Daemon {
                     && info.model().is_some()
                     && let Ok(session) = DeviceSession::open(self.transport.as_mut(), info)
                 {
+                    let model_id = session.model.id.to_owned();
                     self.sessions.push(session);
+                    self.apply_startup_or_active_profile_to_model(&model_id);
                 }
             }
             HotplugEvent::Removed(info) => {
@@ -533,6 +548,51 @@ impl Daemon {
         }
     }
 
+    /// Applies the configured `auto_profiles_default` profile to matching devices
+    /// on startup when no auto-profile rule is currently active (RAM-only, no `0x34`).
+    fn apply_default_profile_if_idle(&mut self) {
+        if self.engine.active_rule().is_some() {
+            return;
+        }
+        let Some(default_id) = self.config.auto_profiles_default.clone() else {
+            return;
+        };
+        match self.store.load(&default_id) {
+            Ok(profile) => {
+                if self.apply_profile(&profile) {
+                    log::info!(
+                        "applied startup default profile '{}' ({})",
+                        profile.name,
+                        profile.id
+                    );
+                    self.trace_dev(
+                        PacketDirection::Profile,
+                        "Startup",
+                        "DefaultProfileApplied",
+                        format!("profile={} ({})", profile.name, profile.id),
+                    );
+                }
+            }
+            Err(error) => log::warn!("cannot load default profile {default_id}: {error}"),
+        }
+    }
+
+    fn apply_startup_or_active_profile_to_model(&mut self, model_id: &str) {
+        let target_id = self
+            .state
+            .active_profile
+            .clone()
+            .or_else(|| self.config.auto_profiles_default.clone());
+        let Some(profile_id) = target_id else {
+            return;
+        };
+        if let Ok(profile) = self.store.load(&profile_id)
+            && profile.model_id == model_id
+        {
+            let _ = self.apply_profile(&profile);
+        }
+    }
+
     fn apply_profile(&mut self, profile: &Profile) -> bool {
         let mut applied_any = false;
         for session in &mut self.sessions {
@@ -588,7 +648,7 @@ impl Daemon {
                         .iter()
                         .map(|p| (p.id.clone(), p.name.clone()))
                         .collect();
-                    Response::Profiles(profiles)
+                    Response::Profiles { profiles }
                 }
                 Err(error) => Response::Error {
                     message: error.to_string(),
@@ -639,6 +699,9 @@ impl Daemon {
                 self.persist_config();
                 if let Some(decision) = self.engine.set_config(self.config.clone()) {
                     self.apply_decision(decision);
+                } else if self.engine.active_rule().is_none() && self.state.active_profile.is_none()
+                {
+                    self.apply_default_profile_if_idle();
                 }
                 self.restart_watcher();
                 Response::Config(Box::new(self.config.clone()))
@@ -671,13 +734,15 @@ impl Daemon {
             Request::SetButtons { device, buttons } => {
                 self.with_session(&device, |session| session.write_keys(buttons))
             }
-            Request::GetDebugLog => Response::DebugLog(self.packet_log.iter().cloned().collect()),
+            Request::GetDebugLog => Response::DebugLog {
+                packets: self.packet_log.iter().cloned().collect(),
+            },
             Request::ClearDebugLog => {
                 self.packet_log.clear();
                 Response::Ok
             }
-            Request::SaveToOnboard { device } => {
-                self.with_session(&device, |session| session.save_to_flash())
+            Request::SaveToOnboard { device, slot } => {
+                self.with_session(&device, |session| session.save_slot_to_flash(slot))
             }
             Request::Restore { device } => self.with_session(&device, |session| session.restore()),
             Request::Reboot { device } => self.with_session(&device, |session| session.reboot()),
@@ -777,6 +842,9 @@ impl Daemon {
                 connected: !self.sessions.is_empty(),
             };
             tray.update(&tray_state);
+            self.state.tray_error = tray.last_error();
+        } else if self.state.tray_error.is_none() {
+            self.state.tray_error = Some("system tray initialization failed".to_owned());
         }
     }
 
@@ -842,7 +910,10 @@ fn describe_request(request: &Request) -> String {
         Request::SetButtons { .. } => "SetButtons".to_owned(),
         Request::GetDebugLog => "GetDebugLog".to_owned(),
         Request::ClearDebugLog => "ClearDebugLog".to_owned(),
-        Request::SaveToOnboard { .. } => "SaveToOnboard(0x34)".to_owned(),
+        Request::SaveToOnboard { slot, .. } => match slot {
+            Some(s) => format!("SaveToOnboard(0x34, slot={s})"),
+            None => "SaveToOnboard(0x34)".to_owned(),
+        },
         Request::Restore { .. } => "Restore".to_owned(),
         Request::Reboot { .. } => "Reboot".to_owned(),
         Request::Shutdown => "Shutdown".to_owned(),
@@ -886,8 +957,12 @@ fn handle_connection(mut stream: Box<dyn Stream>, sender: Sender<DaemonEvent>) {
         let Ok(response) = reply_rx.recv() else {
             return;
         };
-        let Ok(payload) = serde_json::to_string(&response) else {
-            return;
+        let payload = match serde_json::to_string(&response) {
+            Ok(payload) => payload,
+            Err(error) => {
+                log::error!("IPC response serialization failed: {error}");
+                return;
+            }
         };
         if stream.write_line(&payload).is_err() {
             return;

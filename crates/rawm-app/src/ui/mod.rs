@@ -24,7 +24,10 @@ use rawm_profiles::{
     AppConfig, DebugMode, Language, Lighting, Profile, Rule, RuleProfile, Theme as ThemeChoice,
     TriggerMode,
 };
-use rawm_protocol::buttons::{Action, MouseButton, MouseKeyMap};
+use rawm_protocol::buttons::{
+    Action, COMMON_HID_KEYS, KeyCombo, MediaKey, Modifiers, MouseButton, MouseKeyMap,
+    ScrollDirection, hid_usage_label,
+};
 use rawm_protocol::capability::{DeviceCapability, Lod, PowerMode, SA_MH01};
 use rawm_protocol::color::Rgb;
 use rawm_protocol::device::{Transport, find_model_by_id};
@@ -44,6 +47,8 @@ const APP_SVG_BYTES: &[u8] = include_bytes!("../../../../assets/openrawmhub.svg"
 
 /// Delay before slider / DPI edits flush to the daemon over IPC.
 const UI_DEBOUNCE: Duration = Duration::from_millis(250);
+const MIN_WIN_W: f32 = 820.0;
+const MIN_WIN_H: f32 = 560.0;
 
 /// Filter applied to the in-app Debug & Developer diagnostic view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,24 +142,116 @@ pub struct ActionOption(pub Action);
 
 impl fmt::Display for ActionOption {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label = match self.0 {
-            Action::Disabled => "Disabled",
-            Action::Mouse(MouseButton::Left) => "Left click",
-            Action::Mouse(MouseButton::Right) => "Right click",
-            Action::Mouse(MouseButton::Middle) => "Middle click",
-            Action::Mouse(MouseButton::Back) => "Back",
-            Action::Mouse(MouseButton::Forward) => "Forward",
-            Action::Scroll(_) => "Scroll",
-            Action::DpiUp => "DPI +",
-            Action::DpiDown => "DPI −",
-            Action::DpiCycle => "DPI cycle",
-            Action::ProfileNext => "Next profile",
-            Action::ProfilePrev => "Previous profile",
-            Action::OnboardSlot { .. } => "Onboard slot",
-            Action::Media(_) => "Media",
-            Action::Key(_) => "Key combination",
-        };
-        formatter.write_str(label)
+        match self.0 {
+            Action::Disabled => formatter.write_str("Disabled"),
+            Action::Mouse(MouseButton::Left) => formatter.write_str("Left click"),
+            Action::Mouse(MouseButton::Right) => formatter.write_str("Right click"),
+            Action::Mouse(MouseButton::Middle) => formatter.write_str("Middle click"),
+            Action::Mouse(MouseButton::Back) => formatter.write_str("Back (M4)"),
+            Action::Mouse(MouseButton::Forward) => formatter.write_str("Forward (M5)"),
+            Action::Mouse(MouseButton::Button6) => formatter.write_str("Mouse button 6"),
+            Action::Mouse(MouseButton::Button7) => formatter.write_str("Mouse button 7"),
+            Action::Mouse(MouseButton::Button8) => formatter.write_str("Mouse button 8"),
+            Action::Scroll(ScrollDirection::Up) => formatter.write_str("Scroll up"),
+            Action::Scroll(ScrollDirection::Down) => formatter.write_str("Scroll down"),
+            Action::Scroll(ScrollDirection::Left) => formatter.write_str("Tilt left"),
+            Action::Scroll(ScrollDirection::Right) => formatter.write_str("Tilt right"),
+            Action::DpiUp => formatter.write_str("Next CPI stage"),
+            Action::DpiDown => formatter.write_str("Previous CPI stage"),
+            Action::DpiCycle => formatter.write_str("Cycle CPI stage"),
+            Action::DpiStepUp => formatter.write_str("CPI + step"),
+            Action::DpiStepDown => formatter.write_str("CPI − step"),
+            Action::DpiLock { cpi } => write!(formatter, "Sniper CPI ({cpi})"),
+            Action::ProfileNext => formatter.write_str("Next profile"),
+            Action::ProfilePrev => formatter.write_str("Previous profile"),
+            Action::OnboardSlot { slot } => write!(formatter, "Onboard slot {}", slot + 1),
+            Action::OnboardToggle => formatter.write_str("Toggle onboard mode"),
+            Action::OnboardNext => formatter.write_str("Next onboard slot"),
+            Action::OnboardPrev => formatter.write_str("Previous onboard slot"),
+            Action::ShowPower => formatter.write_str("Show battery level"),
+            Action::Media(key) => formatter.write_str(media_label(key)),
+            Action::Key(combo) => {
+                let mut parts = Vec::new();
+                if combo.modifiers.ctrl {
+                    parts.push("Ctrl".to_owned());
+                }
+                if combo.modifiers.shift {
+                    parts.push("Shift".to_owned());
+                }
+                if combo.modifiers.alt {
+                    parts.push("Alt".to_owned());
+                }
+                if combo.modifiers.gui {
+                    parts.push("Win".to_owned());
+                }
+                parts.push(hid_usage_label(combo.usage));
+                formatter.write_str(&parts.join(" + "))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidKeyOption(pub u8);
+
+impl fmt::Display for HidKeyOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&hid_usage_label(self.0))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaOption(pub MediaKey);
+
+impl fmt::Display for MediaOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(media_label(self.0))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonTargetOption(pub usize);
+
+impl fmt::Display for ButtonTargetOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "M{}", self.0 + 1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnboardSlotOption {
+    slot: u8,
+    active: bool,
+}
+
+impl fmt::Display for OnboardSlotOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.active {
+            write!(formatter, "Slot {} ◀", self.slot + 1)
+        } else {
+            write!(formatter, "Slot {}", self.slot + 1)
+        }
+    }
+}
+
+const fn media_label(key: MediaKey) -> &'static str {
+    match key {
+        MediaKey::Mute => "Media: Mute",
+        MediaKey::VolumeUp => "Media: Volume +",
+        MediaKey::VolumeDown => "Media: Volume −",
+        MediaKey::PlayPause => "Media: Play / Pause",
+        MediaKey::Stop => "Media: Stop",
+        MediaKey::Previous => "Media: Previous track",
+        MediaKey::Next => "Media: Next track",
+        MediaKey::Email => "Media: Mail",
+        MediaKey::Calculator => "Media: Calculator",
+        MediaKey::MyComputer => "Media: My Computer",
+        MediaKey::WebSearch => "Media: Web Search",
+        MediaKey::Home => "Media: Browser Home",
+        MediaKey::WebRefresh => "Media: Browser Refresh",
+        MediaKey::WebStop => "Media: Browser Stop",
+        MediaKey::WebForward => "Media: Browser Forward",
+        MediaKey::WebBack => "Media: Browser Back",
     }
 }
 
@@ -203,12 +300,15 @@ pub enum Message {
     MinimizeWindow,
     MaximizeWindow,
     CloseWindow,
+    BringToFront,
+    WindowEvent((window::Id, window::Event)),
     ResizeWindow(window::Direction),
     // Navigation & Sync
     Tab(Tab),
     Device(usize),
     Refresh,
     Tick,
+    PollState,
     PollDebug,
     // DPI & Performance
     SelectDpiStage(usize),
@@ -243,9 +343,18 @@ pub enum Message {
     DeleteProfile(String),
     SaveProfile,
     CreateDefaultProfile,
+    SelectOnboardSlot(OnboardSlotOption),
     SaveOnboard,
     Restore,
     Reboot,
+    // Buttons
+    SelectEditButton(ButtonTargetOption),
+    SetButtonAction(usize, ActionOption),
+    ToggleComboMod(u8),
+    SelectComboKey(HidKeyOption),
+    ApplyComboShortcut,
+    ApplyMediaKey(MediaOption),
+    ResetButtonsDefault,
     DefaultProfile(ProfileOption),
     AutoProfiles(bool),
     LocateAppsBrowse,
@@ -277,6 +386,7 @@ pub enum Message {
     ToggleDebugLive,
     ClearDebug,
     CopyDebug,
+    ShutdownAll,
 }
 
 /// The GUI application state.
@@ -301,6 +411,8 @@ pub struct App {
     debug_live: bool,
     log_path_display: String,
     save_feedback_until: Option<Instant>,
+    startup_sync_attempts: u8,
+    window_size: iced::Size,
     // Active device editable parameters
     param: MouseParam,
     active_stage: usize,
@@ -311,6 +423,11 @@ pub struct App {
     lighting: Lighting,
     color_hex: String,
     buttons: MouseKeyMap,
+    selected_button: usize,
+    combo_mods: Modifiers,
+    combo_key: u8,
+    button_guard_warning: bool,
+    target_onboard_slot: u8,
     // Debounce & flush tracking
     param_dirty: bool,
     sleep_dirty: bool,
@@ -329,9 +446,9 @@ pub struct App {
 }
 
 impl App {
-    /// Creates the window state and loads the daemon snapshot.
-    #[must_use]
-    pub fn new(mock: bool, debug_flag: bool) -> Self {
+    /// Creates the window state, triggers an initial non-blocking snapshot load,
+    /// and brings the newly created window cleanly to the foreground.
+    pub fn boot(mock: bool, debug_flag: bool) -> (Self, Task<Message>) {
         let log_path_display = AppPaths::discover()
             .map(|p| p.log_file().display().to_string())
             .unwrap_or_default();
@@ -356,6 +473,8 @@ impl App {
             debug_live: true,
             log_path_display,
             save_feedback_until: None,
+            startup_sync_attempts: 0,
+            window_size: iced::Size::new(MIN_WIN_W, MIN_WIN_H),
             param: MouseParam::default(),
             active_stage: 1,
             link_xy: true,
@@ -365,6 +484,11 @@ impl App {
             lighting: Lighting::default(),
             color_hex: "#1E90FF".to_owned(),
             buttons: MouseKeyMap::default(),
+            selected_button: 5,
+            combo_mods: Modifiers::NONE,
+            combo_key: 0x04,
+            button_guard_warning: false,
+            target_onboard_slot: 0,
             param_dirty: false,
             sleep_dirty: false,
             lighting_dirty: false,
@@ -380,17 +504,15 @@ impl App {
             app_search: String::new(),
         };
 
-        // Retry briefly if `--ui` opened before the daemon finished its initial HID scan.
-        for attempt in 0..8 {
-            app.reload(true);
-            if app.state.running && !app.state.devices.is_empty() {
-                break;
-            }
-            if attempt < 7 {
-                std::thread::sleep(Duration::from_millis(200));
-            }
+        app.reload(true);
+        if !app.state.running || app.state.devices.is_empty() {
+            app.startup_sync_attempts = 15;
         }
-        app
+        let task = Task::batch([
+            window::latest().and_then(window::gain_focus),
+            Task::done(Message::BringToFront),
+        ]);
+        (app, task)
     }
 
     fn t(&self, key: &str) -> &'static str {
@@ -442,8 +564,11 @@ impl App {
             Ok(_) => {}
             Err(error) => self.status = format!("{}: {error}", self.t("error.daemon")),
         }
-        if let Ok(Response::Profiles(profiles)) = call(&Request::ListProfiles) {
-            self.profiles = profiles;
+        match call(&Request::ListProfiles) {
+            Ok(Response::Profiles { profiles }) => self.profiles = profiles,
+            Ok(Response::Error { message }) => self.status = message,
+            Ok(_) => {}
+            Err(error) => self.status = format!("{}: {error}", self.t("error.daemon")),
         }
         if self.tab == Tab::Debug || self.debug_visible() {
             self.reload_debug_log();
@@ -451,8 +576,29 @@ impl App {
     }
 
     fn reload_debug_log(&mut self) {
-        if let Ok(Response::DebugLog(entries)) = call(&Request::GetDebugLog) {
-            self.packets = entries;
+        if let Ok(Response::DebugLog { packets }) = call(&Request::GetDebugLog) {
+            self.packets = packets;
+        }
+    }
+
+    fn poll_state(&mut self) {
+        if self.debounce_deadline.is_some() {
+            return;
+        }
+        if let Ok(Response::State(state)) = call(&Request::GetState)
+            && *state != self.state
+        {
+            let active_changed = state.active_profile != self.state.active_profile;
+            self.state = *state;
+            if self.selected >= self.state.devices.len() {
+                self.selected = 0;
+            }
+            self.sync_from_device();
+            if active_changed
+                && let Ok(Response::Profiles { profiles }) = call(&Request::ListProfiles)
+            {
+                self.profiles = profiles;
+            }
         }
     }
 
@@ -479,6 +625,9 @@ impl App {
             self.lighting.color.r, self.lighting.color.g, self.lighting.color.b
         );
         self.buttons = device.buttons;
+        self.target_onboard_slot = device
+            .onboard_index
+            .min(device.onboard_slots.saturating_sub(1));
     }
 
     fn device_id(&self) -> Option<String> {
@@ -599,16 +748,20 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            window::events().map(Message::WindowEvent),
+            Subscription::run(state_500ms_stream),
+        ];
         if self.debounce_deadline.is_some()
             || self.flash_poll_until.is_some()
             || self.save_feedback_until.is_some()
+            || self.startup_sync_attempts > 0
         {
-            return Subscription::run(tick_100ms_stream);
+            subs.push(Subscription::run(tick_100ms_stream));
+        } else if self.tab == Tab::Debug && self.debug_live {
+            subs.push(Subscription::run(debug_400ms_stream));
         }
-        if self.tab == Tab::Debug && self.debug_live {
-            return Subscription::run(debug_400ms_stream);
-        }
-        Subscription::none()
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -633,6 +786,37 @@ impl App {
             Message::CloseWindow => {
                 return window::latest().and_then(window::close);
             }
+            Message::BringToFront => {
+                let _ = rawm_platform::focus_existing_window("OpenRawmHub");
+                return window::latest().and_then(window::gain_focus);
+            }
+            Message::WindowEvent((id, event)) => match event {
+                window::Event::Resized(size) => {
+                    if size.width < MIN_WIN_W - 0.5 || size.height < MIN_WIN_H - 0.5 {
+                        let clamped =
+                            iced::Size::new(size.width.max(MIN_WIN_W), size.height.max(MIN_WIN_H));
+                        self.window_size = clamped;
+                        return Task::batch([
+                            window::set_min_size(id, Some(iced::Size::new(MIN_WIN_W, MIN_WIN_H))),
+                            window::resize(id, clamped),
+                        ]);
+                    }
+                    self.window_size = size;
+                }
+                window::Event::Rescaled(_) => {
+                    // Re-apply logical size + min_size after monitor DPI changes
+                    // so frameless cross-monitor drags never shrink or distort UI scale.
+                    let target = iced::Size::new(
+                        self.window_size.width.max(MIN_WIN_W),
+                        self.window_size.height.max(MIN_WIN_H),
+                    );
+                    return Task::batch([
+                        window::set_min_size(id, Some(iced::Size::new(MIN_WIN_W, MIN_WIN_H))),
+                        window::resize(id, target),
+                    ]);
+                }
+                _ => {}
+            },
             Message::ResizeWindow(dir) => {
                 return window::latest().and_then(move |id| window::drag_resize(id, dir));
             }
@@ -648,6 +832,14 @@ impl App {
             Message::Refresh => self.reload(true),
             Message::Tick => {
                 self.flush_debounced();
+                if self.startup_sync_attempts > 0 {
+                    self.startup_sync_attempts -= 1;
+                    self.reload(true);
+                    if self.state.running && !self.state.devices.is_empty() {
+                        self.startup_sync_attempts = 0;
+                    }
+                    let _ = rawm_platform::focus_existing_window("OpenRawmHub");
+                }
                 let now = Instant::now();
                 if let Some(until) = self.flash_poll_until
                     && now >= until
@@ -661,6 +853,7 @@ impl App {
                     self.save_feedback_until = None;
                 }
             }
+            Message::PollState => self.poll_state(),
             Message::PollDebug => self.reload_debug_log(),
             Message::SelectDpiStage(idx) => {
                 self.active_stage = idx;
@@ -800,9 +993,70 @@ impl App {
             Message::DeleteProfile(id) => self.send(Request::DeleteProfile { id }),
             Message::SaveProfile => self.save_new_profile(false),
             Message::CreateDefaultProfile => self.save_new_profile(true),
+            Message::SelectOnboardSlot(opt) => {
+                self.target_onboard_slot = opt.slot;
+            }
             Message::SaveOnboard => {
                 if let Some(device) = self.device_id() {
-                    self.send(Request::SaveToOnboard { device });
+                    self.send(Request::SaveToOnboard {
+                        device,
+                        slot: Some(self.target_onboard_slot),
+                    });
+                }
+            }
+            Message::SelectEditButton(target) => {
+                self.selected_button = target.0;
+                self.button_guard_warning = false;
+                if let Some(Action::Key(combo)) = self.buttons.buttons.get(target.0) {
+                    self.combo_mods = combo.modifiers;
+                    if combo.usage != 0 {
+                        self.combo_key = combo.usage;
+                    }
+                }
+            }
+            Message::SetButtonAction(idx, option) => {
+                self.apply_button_edit(idx, option.0);
+            }
+            Message::ToggleComboMod(bit) => {
+                let mut next = self.combo_mods;
+                match bit {
+                    0 => next.ctrl = !next.ctrl,
+                    1 => next.shift = !next.shift,
+                    2 => next.alt = !next.alt,
+                    _ => next.gui = !next.gui,
+                }
+                let active_count = usize::from(next.ctrl)
+                    + usize::from(next.shift)
+                    + usize::from(next.alt)
+                    + usize::from(next.gui);
+                if active_count <= 2 {
+                    self.combo_mods = next;
+                }
+            }
+            Message::SelectComboKey(key) => {
+                self.combo_key = key.0;
+            }
+            Message::ApplyComboShortcut => {
+                let idx = self.selected_button;
+                let action = Action::Key(KeyCombo {
+                    modifiers: self.combo_mods,
+                    usage: self.combo_key,
+                });
+                self.apply_button_edit(idx, action);
+            }
+            Message::ApplyMediaKey(media) => {
+                let idx = self.selected_button;
+                self.apply_button_edit(idx, Action::Media(media.0));
+            }
+            Message::ResetButtonsDefault => {
+                let defaults = MouseKeyMap::default();
+                self.button_guard_warning = false;
+                self.buttons = defaults;
+                if let Some(device) = self.device_id() {
+                    self.send(Request::SetButtons {
+                        device,
+                        buttons: defaults,
+                    });
                 }
             }
             Message::Restore => {
@@ -991,6 +1245,10 @@ impl App {
                     .join("\n");
                 self.copied_notice = true;
                 return clipboard::write(text_dump);
+            }
+            Message::ShutdownAll => {
+                let _ = call(&Request::Shutdown);
+                return window::latest().and_then(window::close);
             }
         }
         Task::none()
@@ -1720,39 +1978,279 @@ impl App {
             .into()
     }
 
+    fn apply_button_edit(&mut self, index: usize, action: Action) {
+        let count = usize::from(self.current_caps().buttons.max(7)).min(self.buttons.buttons.len());
+        if index >= count {
+            return;
+        }
+        let mut next = self.buttons;
+        next.buttons[index] = action;
+        if !next.has_left_click(count) {
+            self.button_guard_warning = true;
+            self.status = self.t("label.buttons_guard").to_owned();
+            return;
+        }
+        self.button_guard_warning = false;
+        self.buttons = next;
+        if let Some(device) = self.device_id() {
+            self.send(Request::SetButtons {
+                device,
+                buttons: next,
+            });
+        }
+    }
+
     fn buttons_tab(&self, tokens: Tokens) -> Element<'_, Message> {
         let mut list = column![].spacing(6);
         let count = usize::from(self.current_caps().buttons.max(7)).min(self.buttons.buttons.len());
+        let left_count = self.buttons.buttons[..count]
+            .iter()
+            .filter(|a| matches!(a, Action::Mouse(MouseButton::Left)))
+            .count();
+
+        let base_presets = [
+            Action::Disabled,
+            Action::Mouse(MouseButton::Left),
+            Action::Mouse(MouseButton::Right),
+            Action::Mouse(MouseButton::Middle),
+            Action::Mouse(MouseButton::Back),
+            Action::Mouse(MouseButton::Forward),
+            Action::Scroll(ScrollDirection::Up),
+            Action::Scroll(ScrollDirection::Down),
+            Action::Scroll(ScrollDirection::Left),
+            Action::Scroll(ScrollDirection::Right),
+            Action::DpiCycle,
+            Action::DpiUp,
+            Action::DpiDown,
+            Action::DpiStepUp,
+            Action::DpiStepDown,
+            Action::DpiLock { cpi: 400 },
+            Action::DpiLock { cpi: 800 },
+            Action::OnboardNext,
+            Action::OnboardPrev,
+            Action::OnboardToggle,
+            Action::ShowPower,
+            Action::Media(MediaKey::Mute),
+            Action::Media(MediaKey::VolumeUp),
+            Action::Media(MediaKey::VolumeDown),
+            Action::Media(MediaKey::PlayPause),
+        ];
+
         for (index, action) in self.buttons.buttons[..count].iter().enumerate() {
             if index > 0 {
                 list = list.push(divider(tokens));
             }
-            list = list.push(
-                row![
-                    text(format!("M{}", index + 1))
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(tokens.text_muted)
-                        .width(Length::Fixed(38.0)),
-                    text(ActionOption(*action).to_string())
-                        .size(12)
-                        .color(tokens.text),
-                    hspace(),
-                ]
-                .align_y(Alignment::Center)
-                .padding(Padding::from([3, 0])),
+            let is_sole_left =
+                matches!(action, Action::Mouse(MouseButton::Left)) && left_count <= 1;
+
+            let mut options: Vec<ActionOption> = Vec::with_capacity(base_presets.len() + 1);
+            if !base_presets.contains(action) {
+                options.push(ActionOption(*action));
+            }
+            for preset in base_presets {
+                options.push(ActionOption(preset));
+            }
+
+            let picker = pick_list(options, Some(ActionOption(*action)), move |opt| {
+                Message::SetButtonAction(index, opt)
+            })
+            .text_size(12)
+            .width(Length::Fixed(195.0));
+
+            let is_selected = self.selected_button == index;
+            let select_btn = button(
+                text(format!("M{}", index + 1))
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(if is_selected {
+                        tokens.accent_text
+                    } else {
+                        tokens.text
+                    }),
+            )
+            .on_press(Message::SelectEditButton(ButtonTargetOption(index)))
+            .padding(Padding::from([4, 8]))
+            .style(move |_, status| {
+                let bg = if is_selected {
+                    tokens.accent
+                } else if matches!(status, button::Status::Hovered) {
+                    tokens.control_hover
+                } else {
+                    tokens.control_bg
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: if is_selected {
+                            tokens.accent
+                        } else {
+                            tokens.border
+                        },
+                        width: 1.0,
+                        radius: border::Radius::from(6.0),
+                    },
+                    ..button::Style::default()
+                }
+            });
+
+            let mut row_content = row![
+                select_btn,
+                text(ActionOption(*action).to_string())
+                    .size(12)
+                    .color(tokens.text),
+                hspace(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if is_sole_left {
+                row_content = row_content.push(pill_badge(
+                    self.t("label.buttons_primary_lock"),
+                    tokens.accent,
+                    tokens.accent_text,
+                    false,
+                ));
+            }
+            row_content = row_content.push(picker);
+            list = list.push(row_content.padding(Padding::from([2, 0])));
+        }
+
+        let mut list_body = column![list].spacing(8);
+        if self.button_guard_warning {
+            list_body = list_body.push(
+                container(
+                    text(self.t("label.buttons_guard"))
+                        .size(11)
+                        .color(tokens.warning),
+                )
+                .padding(Padding::from([6, 10]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        tokens.warning.r,
+                        tokens.warning.g,
+                        tokens.warning.b,
+                        0.12,
+                    ))),
+                    border: Border {
+                        color: tokens.warning,
+                        width: 1.0,
+                        radius: border::Radius::from(6.0),
+                    },
+                    ..container::Style::default()
+                }),
             );
         }
+        list_body = list_body.push(
+            row![
+                text(self.t("label.buttons_live_hint"))
+                    .size(11)
+                    .color(tokens.text_muted),
+                hspace(),
+                neutral_button(
+                    tokens,
+                    self.t("label.buttons_reset"),
+                    11,
+                    [5, 10],
+                    Some(Message::ResetButtonsDefault),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        let target_options: Vec<ButtonTargetOption> = (0..count).map(ButtonTargetOption).collect();
+        let selected_target = ButtonTargetOption(self.selected_button.min(count.saturating_sub(1)));
+        let key_options: Vec<HidKeyOption> =
+            COMMON_HID_KEYS.iter().copied().map(HidKeyOption).collect();
+        let media_options: Vec<MediaOption> =
+            MediaKey::ALL.iter().copied().map(MediaOption).collect();
+
+        let mod_buttons = row![
+            segmented_button(
+                tokens,
+                "Ctrl",
+                self.combo_mods.ctrl,
+                false,
+                Message::ToggleComboMod(0)
+            ),
+            segmented_button(
+                tokens,
+                "Shift",
+                self.combo_mods.shift,
+                false,
+                Message::ToggleComboMod(1)
+            ),
+            segmented_button(
+                tokens,
+                "Alt",
+                self.combo_mods.alt,
+                false,
+                Message::ToggleComboMod(2)
+            ),
+            segmented_button(
+                tokens,
+                "Win",
+                self.combo_mods.gui,
+                false,
+                Message::ToggleComboMod(3)
+            ),
+        ]
+        .spacing(4);
+
+        let custom_card = column![
+            row![
+                text(self.t("label.target_button"))
+                    .size(11)
+                    .color(tokens.text_muted),
+                pick_list(
+                    target_options,
+                    Some(selected_target),
+                    Message::SelectEditButton
+                )
+                .text_size(12)
+                .width(Length::Fixed(72.0)),
+                text(self.t("label.modifiers"))
+                    .size(11)
+                    .color(tokens.text_muted),
+                mod_buttons,
+                hspace(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(self.t("label.key")).size(11).color(tokens.text_muted),
+                pick_list(
+                    key_options,
+                    Some(HidKeyOption(self.combo_key)),
+                    Message::SelectComboKey
+                )
+                .text_size(12)
+                .width(Length::Fixed(130.0)),
+                accent_button(
+                    tokens,
+                    self.t("label.apply_shortcut"),
+                    12,
+                    [5, 12],
+                    Message::ApplyComboShortcut,
+                ),
+                hspace(),
+                text(self.t("label.media_key"))
+                    .size(11)
+                    .color(tokens.text_muted),
+                pick_list(media_options, None::<MediaOption>, Message::ApplyMediaKey)
+                    .placeholder(self.t("label.media_key"))
+                    .text_size(12)
+                    .width(Length::Fixed(165.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
         scrollable(
             column![
-                card(tokens, self.t("label.buttons"), list),
-                card(
-                    tokens,
-                    self.t("label.coming_v1_1"),
-                    text(self.t("label.buttons_readonly"))
-                        .size(12)
-                        .color(tokens.text_muted),
-                ),
+                card(tokens, self.t("label.buttons"), list_body),
+                card(tokens, self.t("label.custom_shortcut"), custom_card),
             ]
             .spacing(10),
         )
@@ -2010,7 +2508,29 @@ impl App {
         root = root.push(self.monitored_apps_card(tokens));
 
         // Onboard & device maintenance card
+        let (slot_count, active_slot) = self
+            .current_device()
+            .map(|d| (d.onboard_slots.max(1), d.onboard_index))
+            .unwrap_or((1, 0));
+        let slot_options: Vec<OnboardSlotOption> = (0..slot_count)
+            .map(|slot| OnboardSlotOption {
+                slot,
+                active: slot == active_slot,
+            })
+            .collect();
+        let selected_slot_opt = slot_options
+            .iter()
+            .find(|opt| opt.slot == self.target_onboard_slot)
+            .copied()
+            .or_else(|| slot_options.first().copied());
+
         let maintenance = row![
+            text(self.t("label.onboard_slot"))
+                .size(11)
+                .color(tokens.text_muted),
+            pick_list(slot_options, selected_slot_opt, Message::SelectOnboardSlot)
+                .text_size(12)
+                .width(Length::Fixed(96.0)),
             with_tooltip(
                 tokens,
                 neutral_button(
@@ -2045,7 +2565,8 @@ impl App {
                 self.t("tip.reboot"),
             ),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(Alignment::Center);
         root = root.push(card(tokens, self.t("label.onboard"), maintenance));
 
         scrollable(root).height(Length::Fill).into()
@@ -2105,11 +2626,19 @@ impl App {
                 text(self.t("label.default_profile"))
                     .size(12)
                     .color(tokens.text_muted),
+                text(if self.profiles.is_empty() {
+                    self.t("label.no_profiles_saved")
+                } else {
+                    ""
+                })
+                .size(10)
+                .color(tokens.text_muted),
                 hspace(),
                 pick_list(default_options, default_selected, Message::DefaultProfile)
                     .text_size(11)
                     .width(Length::Fixed(180.0)),
             ]
+            .spacing(6)
             .align_y(Alignment::Center),
             divider(tokens),
             locate_row,
@@ -2170,15 +2699,16 @@ impl App {
                     },)
                     .text_size(11)
                     .width(Length::Fixed(115.0)),
+                    pick_list(
+                        trigger_choices.clone(),
+                        Some(TriggerOption(rule.trigger)),
+                        move |opt| Message::SetRuleTrigger(rule_id_trigger.clone(), opt),
+                    )
+                    .text_size(11)
+                    .width(Length::Fixed(105.0)),
                     with_tooltip(
                         tokens,
-                        pick_list(
-                            trigger_choices.clone(),
-                            Some(TriggerOption(rule.trigger)),
-                            move |opt| Message::SetRuleTrigger(rule_id_trigger.clone(), opt),
-                        )
-                        .text_size(11)
-                        .width(Length::Fixed(105.0)),
+                        pill_badge("?", tokens.control_bg, tokens.text_muted, false),
                         self.t("tip.trigger"),
                     ),
                     neutral_button(
@@ -2505,6 +3035,25 @@ impl App {
                     .align_y(Alignment::Center),
                     self.t("tip.debug_mode"),
                 ),
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    row![
+                        text(self.t("label.stop_daemon"))
+                            .size(12)
+                            .color(tokens.text),
+                        hspace(),
+                        neutral_button(
+                            tokens,
+                            self.t("label.stop_btn"),
+                            11,
+                            [5, 12],
+                            Some(Message::ShutdownAll),
+                        ),
+                    ]
+                    .align_y(Alignment::Center),
+                    self.t("tip.stop_daemon"),
+                ),
             ]
             .spacing(6),
         );
@@ -2625,17 +3174,33 @@ impl App {
         .spacing(5)
         .align_y(Alignment::Center);
 
+        let tray_line = match &self.state.tray_error {
+            Some(err) => format!("Tray: ERROR ({err})"),
+            None => "Tray: OK".to_owned(),
+        };
         let header = column![
             top_controls,
             filter_row,
-            text(format!(
-                "{}: {}",
-                self.t("debug.log_file"),
-                self.log_path_display
-            ))
-            .size(10)
-            .font(Font::MONOSPACE)
-            .color(tokens.text_muted),
+            row![
+                text(format!(
+                    "{}: {}",
+                    self.t("debug.log_file"),
+                    self.log_path_display
+                ))
+                .size(10)
+                .font(Font::MONOSPACE)
+                .color(tokens.text_muted),
+                hspace(),
+                text(tray_line).size(10).font(Font::MONOSPACE).color(
+                    if self.state.tray_error.is_some() {
+                        tokens.danger
+                    } else {
+                        tokens.success
+                    }
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
         .spacing(6)
         .into();
@@ -2959,6 +3524,10 @@ fn tick_100ms_stream() -> impl iced::futures::Stream<Item = Message> {
     interval_stream(Duration::from_millis(100), Message::Tick)
 }
 
+fn state_500ms_stream() -> impl iced::futures::Stream<Item = Message> {
+    interval_stream(Duration::from_millis(500), Message::PollState)
+}
+
 fn debug_400ms_stream() -> impl iced::futures::Stream<Item = Message> {
     interval_stream(Duration::from_millis(400), Message::PollDebug)
 }
@@ -3007,7 +3576,7 @@ fn parse_hex_rgb(raw: &str) -> Option<Rgb> {
 pub fn run(mock: bool, debug: bool) -> crate::Result<()> {
     let icon = rawm_platform::app_icon_rgba()
         .and_then(|(rgba, w, h)| iced::window::icon::from_rgba(rgba, w, h).ok());
-    iced::application(move || App::new(mock, debug), App::update, App::view)
+    iced::application(move || App::boot(mock, debug), App::update, App::view)
         .title("OpenRawmHub")
         .theme(App::theme)
         .subscription(App::subscription)

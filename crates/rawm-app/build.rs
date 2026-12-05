@@ -2,6 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    let build_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    println!("cargo:rustc-env=OPENRAWMHUB_BUILD_ID={build_id}");
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

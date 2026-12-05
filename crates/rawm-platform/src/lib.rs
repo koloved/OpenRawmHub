@@ -52,8 +52,9 @@ mod platform {
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, FindWindowW, MSG, PM_REMOVE, PeekMessageW, SW_RESTORE,
-        SetForegroundWindow, ShowWindow, TranslateMessage,
+        DispatchMessageW, FindWindowW, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
+        SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, TranslateMessage,
     };
 
     pub(super) fn pump_messages() {
@@ -119,6 +120,25 @@ mod platform {
                 return false;
             }
             ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOW);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
             SetForegroundWindow(hwnd);
             true
         }

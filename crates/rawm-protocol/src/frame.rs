@@ -91,6 +91,30 @@ impl Frame {
         Self::new(Cmd::Action, payload)
     }
 
+    /// Builds `CFG.RESET (0x03)` to clear active RAM button overrides before re-upload.
+    #[must_use]
+    pub fn reset_keys() -> Self {
+        Self::config(crate::cmd::CfgId::Reset, &[])
+    }
+
+    /// Builds `ACTION_SAVE_CONFIG_TO_FDS (0x34)` transaction begin for `slot`.
+    #[must_use]
+    pub fn save_config_start(slot: u8) -> Self {
+        Self::action(
+            crate::cmd::CfgId::SaveConfigToFds,
+            0x0001 | (u32::from(slot) << 8),
+        )
+    }
+
+    /// Builds `ACTION_SAVE_CONFIG_TO_FDS (0x34)` commit frame.
+    #[must_use]
+    pub fn save_config_commit(secondary: bool) -> Self {
+        Self::action(
+            crate::cmd::CfgId::SaveConfigToFds,
+            if secondary { 0x0100 } else { 0x0000 },
+        )
+    }
+
     /// Returns the configuration identifier carried by the payload, if any.
     #[must_use]
     pub fn cfg_id(&self) -> Option<crate::cmd::CfgId> {
@@ -180,6 +204,49 @@ impl Frame {
         out.push((sum >> 8) as u8);
         out.extend_from_slice(&packet);
         Ok(out)
+    }
+
+    /// Verifies and unwraps a `CFG.CRC (0x24)` payload starting immediately
+    /// after the `0x24` identifier (`[crc_lo, crc_hi, ...inner_frame]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PayloadTooShort`], [`Error::InvalidValue`] when the
+    /// CRC mismatches, or inner [`Frame::decode`] errors.
+    pub fn unwrap_crc_payload(data: &[u8]) -> Result<Self> {
+        if data.len() < 4 {
+            return Err(Error::PayloadTooShort {
+                expected: 4,
+                actual: data.len(),
+            });
+        }
+        let expected = u16::from_le_bytes([data[0], data[1]]);
+        let inner = &data[2..];
+        let actual = crate::crc::crc16_ccitt_false(inner);
+        if expected != actual {
+            return Err(Error::InvalidValue {
+                field: "crc16",
+                value: i64::from(expected),
+            });
+        }
+        Self::decode(inner)
+    }
+
+    /// Decodes a complete `CFG.CRC (0x24)` wire frame and extracts the inner frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] when the outer frame is not `CFG.CRC`
+    /// or its checksum fails.
+    pub fn decode_crc_wrapped(bytes: &[u8]) -> Result<Self> {
+        let outer = Self::decode(bytes)?;
+        if outer.cmd != Cmd::Config || outer.cfg_id() != Some(crate::cmd::CfgId::Crc) {
+            return Err(Error::InvalidValue {
+                field: "crc_wrapper_cmd",
+                value: i64::from(outer.cmd.as_u8()),
+            });
+        }
+        Self::unwrap_crc_payload(&outer.payload[1..])
     }
 }
 
@@ -375,6 +442,45 @@ mod tests {
         assert_eq!(reports.len(), 3);
         assert!(reports.iter().all(|report| report[0] == 0xC0));
         assert_eq!(reports[0][1], 0x80 | 62);
+    }
+
+    #[test]
+    fn crc_wrap_and_unwrap_match_vendor_layout() {
+        let inner = Frame::reset_keys();
+        let inner_bytes = inner.encode().expect("encodes");
+        assert_eq!(inner_bytes, vec![0x03, 0x03, 0x03]);
+        let crc = crate::crc::crc16_ccitt_false(&inner_bytes).to_le_bytes();
+        let wrapped = inner.wrap_crc().expect("wraps");
+        assert_eq!(wrapped[0], 0x03);
+        assert_eq!(wrapped[1], 0x08);
+        assert_eq!(wrapped[2], CfgId::Crc.as_u8());
+        assert_eq!(&wrapped[3..5], &crc);
+        assert_eq!(&wrapped[5..8], &inner_bytes);
+        let decoded = Frame::decode_crc_wrapped(&wrapped).expect("unwraps");
+        assert_eq!(decoded, inner);
+
+        let mut bad = wrapped.clone();
+        bad[3] ^= 0x01;
+        assert!(matches!(
+            Frame::decode_crc_wrapped(&bad),
+            Err(Error::InvalidValue { field: "crc16", .. })
+        ));
+    }
+
+    #[test]
+    fn onboard_fds_start_and_commit_frames() {
+        let start = Frame::save_config_start(2).encode().expect("encodes");
+        assert_eq!(start, vec![0x06, 0x07, 0x34, 0x01, 0x02, 0x00, 0x00]);
+        let commit_primary = Frame::save_config_commit(false).encode().expect("encodes");
+        assert_eq!(
+            commit_primary,
+            vec![0x06, 0x07, 0x34, 0x00, 0x00, 0x00, 0x00]
+        );
+        let commit_secondary = Frame::save_config_commit(true).encode().expect("encodes");
+        assert_eq!(
+            commit_secondary,
+            vec![0x06, 0x07, 0x34, 0x00, 0x01, 0x00, 0x00]
+        );
     }
 
     #[test]

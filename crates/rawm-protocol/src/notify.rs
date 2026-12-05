@@ -14,10 +14,14 @@ pub const NOTIFY_INFO: u8 = 0x0C;
 pub const NOTIFY_BATTERY: u8 = 0x17;
 /// Receiver RSSI.
 pub const NOTIFY_RSSI: u8 = 0x1C;
+/// Mouse button/function configuration read-back entry or stream marker.
+pub const NOTIFY_MOUSE_CONFIG: u8 = 0x14;
 /// Glass Mode changed.
 pub const NOTIFY_GLASS_MODE: u8 = 0x21;
 /// Active onboard slot changed.
 pub const NOTIFY_ONBOARD_INDEX: u8 = 0x22;
+/// Per-slot onboard status bitmasks changed.
+pub const NOTIFY_ONBOARD_STATUS: u8 = 0x23;
 
 /// A decoded `NOTIFY` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,8 +41,22 @@ pub enum NotifyEvent {
     },
     /// Receiver signal strength in dBm.
     Rssi(u8),
+    /// Start of a `NOTIFY 0x14` key configuration read-back stream for `slot`.
+    MouseConfigStart {
+        /// Zero-based onboard slot index.
+        slot: u8,
+    },
+    /// One sub-frame inside a `NOTIFY 0x14` key configuration read-back stream.
+    MouseConfigEntry {
+        /// Encoded inner `CMD_CONFIG` frame bytes (`0x16`, `0x18`, etc.).
+        raw_frame: Vec<u8>,
+    },
+    /// End of a `NOTIFY 0x14` key configuration read-back stream (`0xFF`).
+    MouseConfigEnd,
     /// The active onboard slot changed.
     OnboardIndex(u8),
+    /// Updated per-slot onboard status bitmasks.
+    OnboardStatus(Vec<u8>),
     /// An event this build does not decode.
     Other {
         /// Raw event kind.
@@ -58,7 +76,11 @@ impl NotifyEvent {
             Self::Info(_) => NOTIFY_INFO,
             Self::Battery { .. } => NOTIFY_BATTERY,
             Self::Rssi(_) => NOTIFY_RSSI,
+            Self::MouseConfigStart { .. }
+            | Self::MouseConfigEntry { .. }
+            | Self::MouseConfigEnd => NOTIFY_MOUSE_CONFIG,
             Self::OnboardIndex(_) => NOTIFY_ONBOARD_INDEX,
+            Self::OnboardStatus(_) => NOTIFY_ONBOARD_STATUS,
             Self::Other { kind, .. } => *kind,
         }
     }
@@ -118,10 +140,25 @@ pub fn parse(payload: &[u8]) -> Result<NotifyEvent> {
             need(1)?;
             Ok(NotifyEvent::Rssi(value[0]))
         }
+        NOTIFY_MOUSE_CONFIG => {
+            need(1)?;
+            if value.len() == 1 {
+                if value[0] == 0xFF {
+                    Ok(NotifyEvent::MouseConfigEnd)
+                } else {
+                    Ok(NotifyEvent::MouseConfigStart { slot: value[0] })
+                }
+            } else {
+                Ok(NotifyEvent::MouseConfigEntry {
+                    raw_frame: value.to_vec(),
+                })
+            }
+        }
         NOTIFY_ONBOARD_INDEX => {
             need(1)?;
             Ok(NotifyEvent::OnboardIndex(value[0]))
         }
+        NOTIFY_ONBOARD_STATUS => Ok(NotifyEvent::OnboardStatus(value.to_vec())),
         other => Ok(NotifyEvent::Other {
             kind: other,
             data: value.to_vec(),
@@ -195,6 +232,35 @@ mod tests {
         assert_eq!(
             parse(&payload).expect("parses"),
             NotifyEvent::Info(r#"{"r":"1.7.2"}"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn mouse_config_and_onboard_events() {
+        assert_eq!(
+            parse(&[NOTIFY_MOUSE_CONFIG, 0x00]).expect("start"),
+            NotifyEvent::MouseConfigStart { slot: 0 }
+        );
+        assert_eq!(
+            parse(&[NOTIFY_MOUSE_CONFIG, 0xFF]).expect("end"),
+            NotifyEvent::MouseConfigEnd
+        );
+        let raw_entry = vec![0x03, 0x0A, 0x16, 0x01, 0x0F, 0x00, 0x01, 0x03, 0x00, 0x00];
+        let mut payload = vec![NOTIFY_MOUSE_CONFIG];
+        payload.extend_from_slice(&raw_entry);
+        assert_eq!(
+            parse(&payload).expect("entry"),
+            NotifyEvent::MouseConfigEntry {
+                raw_frame: raw_entry
+            }
+        );
+        assert_eq!(
+            parse(&[NOTIFY_ONBOARD_INDEX, 0x02]).expect("slot"),
+            NotifyEvent::OnboardIndex(2)
+        );
+        assert_eq!(
+            parse(&[NOTIFY_ONBOARD_STATUS, 0x81, 0x82]).expect("status"),
+            NotifyEvent::OnboardStatus(vec![0x81, 0x82])
         );
     }
 

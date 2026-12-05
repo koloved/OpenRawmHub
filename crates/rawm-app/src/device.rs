@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use rawm_hid::{HidDevice, HidDeviceInfo, HidTransport};
 use rawm_profiles::Lighting;
-use rawm_protocol::buttons::MouseKeyMap;
+use rawm_protocol::buttons::{Action, MouseKeyMap, decode_notify_entry};
 use rawm_protocol::cmd::{CfgId, Cmd};
 use rawm_protocol::device::DeviceModel;
 use rawm_protocol::frame::{Frame, Reassembler, chunk_reports};
@@ -53,6 +53,12 @@ pub struct DeviceSession {
     pub rssi: Option<u8>,
     /// Active onboard slot.
     pub onboard_index: u8,
+    /// Total onboard slots reported by the device.
+    pub onboard_slots: u8,
+    /// Per-slot onboard status bitmasks.
+    pub onboard_status: Vec<u8>,
+    /// True once `NOTIFY 0x14` end-of-stream (`0xFF`) has been observed.
+    pub config_loaded: bool,
     /// Deadline after which a manual edit is written to flash.
     pub flash_deadline: Option<Instant>,
     reassembler: Reassembler,
@@ -86,6 +92,9 @@ impl DeviceSession {
             charging: false,
             rssi: None,
             onboard_index: 0,
+            onboard_slots: model.caps.onboard_slots.max(1),
+            onboard_status: Vec::new(),
+            config_loaded: false,
             flash_deadline: None,
             reassembler: Reassembler::new(),
             info_text: String::new(),
@@ -118,6 +127,11 @@ impl DeviceSession {
                 self.channel = None;
             }
         }
+        // Only drain NOTIFY 0x14 button config stream from the target mouse,
+        // never from an idle wireless receiver.
+        if !self.model.transport.is_wireless() || self.channel.is_some() {
+            self.drain_button_config();
+        }
         Ok(())
     }
 
@@ -125,6 +139,7 @@ impl DeviceSession {
         // A previous answer must not be mistaken for this one.
         self.info_text.clear();
         self.reassembler.clear();
+        self.config_loaded = false;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -134,7 +149,12 @@ impl DeviceSession {
             self.send_frame(&Frame::query(timestamp))?;
             let deadline = Instant::now() + QUERY_TIMEOUT;
             while Instant::now() < deadline {
-                let _ = self.read_frame(1)?;
+                if let Some(frame) = self.read_frame(1)?
+                    && frame.cmd == Cmd::Notify
+                    && let Ok(event) = notify::parse(&frame.payload)
+                {
+                    self.apply_notify(&event);
+                }
                 if let Some(info) = self.take_info() {
                     self.accept_info(info);
                     return Ok(());
@@ -142,6 +162,50 @@ impl DeviceSession {
             }
         }
         Err(Error::Ipc("device did not answer the query".to_owned()))
+    }
+
+    /// Collects the asynchronous `NOTIFY 0x14` key-configuration stream emitted after `CMD_QUERY`.
+    pub fn drain_button_config(&mut self) {
+        if self.config_loaded {
+            return;
+        }
+        let max_deadline = Instant::now() + Duration::from_millis(450);
+        let mut idle_deadline = Instant::now() + Duration::from_millis(120);
+        let mut saw_stream = false;
+        while Instant::now() < max_deadline && Instant::now() < idle_deadline && !self.config_loaded
+        {
+            match self.read_frame(15) {
+                Ok(Some(frame)) => {
+                    idle_deadline = Instant::now() + Duration::from_millis(150);
+                    if frame.cmd == Cmd::Notify
+                        && let Ok(event) = notify::parse(&frame.payload)
+                    {
+                        if matches!(
+                            event,
+                            NotifyEvent::MouseConfigStart { .. }
+                                | NotifyEvent::MouseConfigEntry { .. }
+                        ) {
+                            saw_stream = true;
+                        }
+                        self.apply_notify(&event);
+                    }
+                    // Continue draining any additional frames already buffered in `reassembler`.
+                    while let Some(queued) = self.reassembler.next_frame() {
+                        if queued.cmd == Cmd::Notify
+                            && let Ok(event) = notify::parse(&queued.payload)
+                        {
+                            self.apply_notify(&event);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if !saw_stream && Instant::now() >= idle_deadline {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     fn take_info(&mut self) -> Option<DeviceInfo> {
@@ -203,7 +267,13 @@ impl DeviceSession {
         self.charging = info.is_charging();
         self.crc = info.requires_crc();
         self.onboard_index = info.oci.and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+        self.onboard_slots = info
+            .ocn
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(self.model.caps.onboard_slots)
+            .max(1);
         let parsed = MouseParam::from_info(&info);
+        self.onboard_status = parsed.onboard_status.clone();
         self.param = parsed;
         self.lighting.apply_light_byte(self.param.light_byte);
         self.device_info = info;
@@ -324,15 +394,58 @@ impl DeviceSession {
         Ok(())
     }
 
-    /// Writes the button map to device RAM.
+    /// Writes the button map to device RAM using `0x03` reset + `0x16`/`0x18` entries.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Hid`] when the write fails.
+    /// Returns [`Error::Ipc`] if Left Click would become completely unbound,
+    /// or [`Error::Hid`] when the write fails.
     pub fn write_keys(&mut self, keys: MouseKeyMap) -> Result<()> {
-        self.send_frame(&Frame::config(CfgId::MouseKey, &keys.to_bytes()))?;
+        let count = usize::from(self.model.caps.buttons).max(1);
+        if !keys.has_left_click(count) {
+            return Err(Error::Ipc(
+                "safety guard: Left Click must remain assigned to at least one button".to_owned(),
+            ));
+        }
+        let cpi_step = self.cpi_step();
+        for frame in keys.to_config_frames(count, cpi_step, true) {
+            self.send_frame(&frame)?;
+        }
         self.keys = keys;
         Ok(())
+    }
+
+    /// Writes a single button's `0x16`/`0x18` binding to device RAM without `0x03` or `0x34`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ipc`] if Left Click would become completely unbound or the index
+    /// is out of bounds, or [`Error::Hid`] when the write fails.
+    pub fn write_single_button(&mut self, button_index: usize, action: Action) -> Result<()> {
+        let count = usize::from(self.model.caps.buttons).max(1);
+        if button_index >= count {
+            return Err(Error::Ipc(format!(
+                "button index {button_index} out of range for model {}",
+                self.model.name
+            )));
+        }
+        let mut next = self.keys;
+        next.buttons[button_index] = action;
+        if !next.has_left_click(count) {
+            return Err(Error::Ipc(
+                "safety guard: Left Click must remain assigned to at least one button".to_owned(),
+            ));
+        }
+        let cpi_step = self.cpi_step();
+        for frame in next.single_button_frames(button_index, cpi_step) {
+            self.send_frame(&frame)?;
+        }
+        self.keys = next;
+        Ok(())
+    }
+
+    fn cpi_step(&self) -> u16 {
+        self.model.caps.dpi.step.max(1)
     }
 
     /// Writes the wireless sleep timer in seconds to device RAM.
@@ -364,18 +477,39 @@ impl DeviceSession {
         Ok(())
     }
 
-    /// Sends `SAVE_CONFIG_TO_FDS (0x34)`.
+    /// Commits RAM parameters and key assignments to an onboard flash slot via `0x34`.
     ///
-    /// This is the only flash write in the codebase and must only be called
-    /// under the policy documented in `docs/protocol/onboard-slots.md`.
+    /// Uses the vendor transaction sequence:
+    /// `0x03` reset -> `0x34` Start (`0x01 | (slot << 8)`) -> `0x16`/`0x18` entries -> `0x34` Commit (`0x00`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Hid`] when any frame cannot be sent.
+    pub fn save_slot_to_flash(&mut self, slot: Option<u8>) -> Result<()> {
+        let target_slot = slot
+            .unwrap_or(self.onboard_index)
+            .min(self.onboard_slots.saturating_sub(1));
+        let count = usize::from(self.model.caps.buttons).max(1);
+        let cpi_step = self.cpi_step();
+
+        self.send_frame(&Frame::reset_keys())?;
+        self.send_frame(&Frame::save_config_start(target_slot))?;
+        for frame in self.keys.to_config_frames(count, cpi_step, false) {
+            self.send_frame(&frame)?;
+        }
+        self.send_frame(&Frame::save_config_commit(false))?;
+        self.onboard_index = target_slot;
+        self.flash_deadline = None;
+        Ok(())
+    }
+
+    /// Sends `SAVE_CONFIG_TO_FDS (0x34)` for the active onboard slot.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Hid`] when the action fails.
     pub fn save_to_flash(&mut self) -> Result<()> {
-        self.send_frame(&Frame::action(CfgId::SaveConfigToFds, 0))?;
-        self.flash_deadline = None;
-        Ok(())
+        self.save_slot_to_flash(None)
     }
 
     /// Sends `RESTORE (0x35)`.
@@ -445,7 +579,24 @@ impl DeviceSession {
                 self.charging = *charging;
             }
             NotifyEvent::Rssi(value) => self.rssi = Some(*value),
+            NotifyEvent::MouseConfigStart { .. } => {
+                self.keys = MouseKeyMap::default();
+                self.config_loaded = false;
+            }
+            NotifyEvent::MouseConfigEntry { raw_frame } => {
+                let step = self.cpi_step();
+                if let Ok(Some((triggers, action))) = decode_notify_entry(raw_frame, step) {
+                    self.keys.apply_wire_binding(&triggers, action);
+                }
+            }
+            NotifyEvent::MouseConfigEnd => {
+                self.config_loaded = true;
+            }
             NotifyEvent::OnboardIndex(index) => self.onboard_index = *index,
+            NotifyEvent::OnboardStatus(bytes) => {
+                self.onboard_status = bytes.clone();
+                self.param.onboard_status = bytes.clone();
+            }
             NotifyEvent::Info(text) => {
                 self.info_text.push_str(text);
                 if let Some(info) = self.take_info() {
@@ -473,6 +624,8 @@ impl DeviceSession {
             dpi_y: self.param.cpi_y,
             polling_rate: self.param.polling_rate,
             onboard_index: self.onboard_index,
+            onboard_slots: self.onboard_slots,
+            onboard_status: self.onboard_status.clone(),
             connected: true,
             param: self.param.clone(),
             sleep_time: self.sleep_time,

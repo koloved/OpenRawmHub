@@ -106,8 +106,16 @@ pub fn run(mock: bool, pid: Option<u16>) -> Result<()> {
     println!("power:    {}", session.param.power_mode);
     println!("motion:   {}", session.param.motion_sync);
     println!("ripple:   {}", session.param.ripple_control);
-    println!("onboard:  slot {}", session.onboard_index);
+    println!(
+        "onboard:  slot {} of {}",
+        session.onboard_index, session.onboard_slots
+    );
     println!("dpi table: {:?}", session.param.dpi_levels);
+    println!("buttons (loaded={}):", session.config_loaded);
+    let btn_count = usize::from(session.model.caps.buttons).min(8);
+    for (idx, action) in session.keys.buttons[..btn_count].iter().enumerate() {
+        println!("  M{}: {:?}", idx + 1, action);
+    }
     match session.read_rssi() {
         Ok(Some(rssi)) => println!("rssi:     {rssi} (raw)"),
         Ok(None) => println!("rssi:     no answer to READ_RSSI"),
@@ -191,7 +199,11 @@ pub fn write_test(mock: bool, pid: Option<u16>) -> Result<()> {
         original.cpi_x, original.polling_rate
     );
     session.write_param(original.clone())?;
-    refresh_with_retry(&mut session)?;
+    if mock {
+        session.refresh()?;
+    } else {
+        refresh_with_retry(&mut session)?;
+    }
     let read_back = MouseParam::from_info(&session.device_info);
     println!(
         "    read back: cpi {} · polling {} Hz · lod {} · power {} · ms {} · rctrl {}",
@@ -223,7 +235,11 @@ pub fn write_test(mock: bool, pid: Option<u16>) -> Result<()> {
     let mut changed = original.clone();
     changed.polling_rate = target_rate;
     session.write_param(changed)?;
-    refresh_with_retry(&mut session)?;
+    if mock {
+        session.refresh()?;
+    } else {
+        refresh_with_retry(&mut session)?;
+    }
     let after_change = MouseParam::from_info(&session.device_info);
     println!("    device now reports {} Hz", after_change.polling_rate);
     if after_change.polling_rate != target_rate {
@@ -237,7 +253,11 @@ pub fn write_test(mock: bool, pid: Option<u16>) -> Result<()> {
     // Step 3 — restore the original value.
     println!("\n[3] restoring polling {} Hz", original.polling_rate);
     session.write_param(original.clone())?;
-    refresh_with_retry(&mut session)?;
+    if mock {
+        session.refresh()?;
+    } else {
+        refresh_with_retry(&mut session)?;
+    }
     let restored = MouseParam::from_info(&session.device_info);
     println!("    device now reports {} Hz", restored.polling_rate);
     if restored.polling_rate != original.polling_rate {
@@ -248,6 +268,95 @@ pub fn write_test(mock: bool, pid: Option<u16>) -> Result<()> {
     }
     println!("    OK — original value restored");
     println!("\nno 0x34, 0x35 or 0x33 packet was sent");
+    Ok(())
+}
+
+/// Runs a reversible RAM-only remap test strictly on M6 (index 5), never touching M1 or flash (`0x34`).
+///
+/// # Errors
+///
+/// Returns an error when no RAWM device answers or read-back disagrees with the write.
+pub fn remap_test(mock: bool, pid: Option<u16>) -> Result<()> {
+    use rawm_protocol::buttons::{Action, MouseButton};
+
+    let mut transport: Box<dyn HidTransport> = if mock {
+        Box::new(MockTransport::with_default_devices())
+    } else {
+        Box::new(HidApiTransport::new()?)
+    };
+    let devices = transport.enumerate()?;
+    let mut candidates: Vec<_> = devices
+        .iter()
+        .filter(|info| {
+            info.is_rawm()
+                && info.is_vendor_collection()
+                && info.model().is_some()
+                && pid.is_none_or(|wanted| info.product_id == wanted)
+        })
+        .cloned()
+        .collect();
+    candidates.sort_by_key(|info| {
+        info.model()
+            .map_or(1, |model| i32::from(model.transport.is_wireless()))
+    });
+
+    let mut session = None;
+    for target in candidates {
+        match DeviceSession::open(transport.as_mut(), target) {
+            Ok(opened) => {
+                session = Some(opened);
+                break;
+            }
+            Err(error) => println!("  no answer: {error}"),
+        }
+    }
+    let mut session =
+        session.ok_or_else(|| Error::Ipc("no RAWM device answered the query".to_owned()))?;
+
+    println!("device:   {}", session.model.name);
+    let original_m6 = session.keys.buttons[5];
+    println!(
+        "[1] current M6 = {:?} (M1 = {:?})",
+        original_m6, session.keys.buttons[0]
+    );
+
+    let replacement = if original_m6 == Action::DpiUp {
+        Action::Mouse(MouseButton::Middle)
+    } else {
+        Action::DpiUp
+    };
+    println!("[2] remapping M6 -> {replacement:?} (RAM only, single 0x16/0x18 without 0x03/0x34)");
+    session.write_single_button(5, replacement)?;
+    if mock {
+        session.refresh()?;
+    } else {
+        refresh_with_retry(&mut session)?;
+    }
+    println!("    read back M6 = {:?}", session.keys.buttons[5]);
+    if session.keys.buttons[5] != replacement {
+        // Attempt best-effort restore before returning error.
+        let _ = session.write_single_button(5, original_m6);
+        return Err(Error::Ipc(format!(
+            "M6 read-back mismatch: expected {replacement:?}, got {:?}",
+            session.keys.buttons[5]
+        )));
+    }
+
+    println!("[3] restoring original M6 = {original_m6:?}");
+    session.write_single_button(5, original_m6)?;
+    if mock {
+        session.refresh()?;
+    } else {
+        refresh_with_retry(&mut session)?;
+    }
+    println!("    read back M6 = {:?}", session.keys.buttons[5]);
+    if session.keys.buttons[5] != original_m6 {
+        return Err(Error::Ipc(format!(
+            "M6 restore mismatch: expected {original_m6:?}, got {:?}",
+            session.keys.buttons[5]
+        )));
+    }
+    println!("    OK — M6 remapped cleanly without touching 0x34 or M1");
     Ok(())
 }
 
@@ -357,5 +466,16 @@ fn raw_diagnostic(transport: &mut dyn HidTransport, target: &rawm_hid::HidDevice
         let path = std::path::Path::new("target/probe-dump.txt");
         let _ = std::fs::write(path, &dump);
         println!("  dump written to {}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_probe_and_m6_remap_round_trip() {
+        run(true, Some(0x232C)).expect("mock probe succeeds");
+        remap_test(true, Some(0x232C)).expect("mock M6 remap and restore succeeds");
     }
 }

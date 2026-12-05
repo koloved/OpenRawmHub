@@ -63,6 +63,8 @@ impl Cmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CfgId {
+    /// Reset active key assignments in RAM prior to uploading a key table.
+    Reset = 0x03,
     /// Lighting mode and colour.
     Light = 0x12,
     /// DPI, polling rate, LOD, sensor toggles and power settings.
@@ -100,6 +102,7 @@ impl CfgId {
     #[must_use]
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
+            0x03 => Some(Self::Reset),
             0x12 => Some(Self::Light),
             0x15 => Some(Self::MouseParam),
             0x16 => Some(Self::MouseKey),
@@ -151,6 +154,7 @@ mod tests {
     #[test]
     fn cfg_round_trip() {
         for cfg in [
+            CfgId::Reset,
             CfgId::Light,
             CfgId::MouseParam,
             CfgId::MouseKey,
