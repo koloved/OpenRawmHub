@@ -453,6 +453,49 @@ pub fn with_tooltip<'a, M: 'a>(
         .into()
 }
 
+pub fn titlebar_button<'a, M: Clone + 'a>(
+    tokens: Tokens,
+    glyph: &'a str,
+    danger: bool,
+    on_press: M,
+) -> iced::widget::Button<'a, M> {
+    button(
+        container(text(glyph).size(12))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(30.0))
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Center),
+    )
+    .padding(0)
+    .on_press(on_press)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if hovered && danger {
+            Color::from_rgb8(0xED, 0x42, 0x45)
+        } else if hovered {
+            tokens.control_hover
+        } else {
+            Color::TRANSPARENT
+        };
+        let fg = if hovered && danger {
+            Color::WHITE
+        } else if hovered {
+            tokens.text
+        } else {
+            tokens.text_muted
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                radius: border::Radius::from(4.0),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+}
+
 pub fn themed_slider<'a, T, M>(
     tokens: Tokens,
     range: std::ops::RangeInclusive<T>,

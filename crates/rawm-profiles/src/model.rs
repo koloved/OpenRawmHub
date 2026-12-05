@@ -332,6 +332,19 @@ const fn default_true() -> bool {
     true
 }
 
+/// Verbosity level for in-app debug capture and file logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugMode {
+    /// Only errors/warnings are written to the log file; UI Debug tab is off unless `--debug` is set.
+    #[default]
+    Off,
+    /// Captures HID TX/RX frames and warnings/info events.
+    Standard,
+    /// Developer trace: captures raw HID packets, IPC calls, window/process watcher, rules, and all logs.
+    Developer,
+}
+
 /// The persisted application configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -368,6 +381,9 @@ pub struct AppConfig {
     /// Show the Debug packet-log tab in the sidebar.
     #[serde(default)]
     pub debug_tab: bool,
+    /// Runtime diagnostic capture mode (`Off`, `Standard`, `Developer`).
+    #[serde(default)]
+    pub debug_mode: DebugMode,
 }
 
 const fn default_accent() -> Rgb {
@@ -388,6 +404,7 @@ impl Default for AppConfig {
             notifications: true,
             auto_profiles_paused: false,
             debug_tab: false,
+            debug_mode: DebugMode::Off,
         }
     }
 }

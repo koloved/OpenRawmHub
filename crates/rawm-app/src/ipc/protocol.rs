@@ -6,14 +6,22 @@ use rawm_protocol::device::{DeviceKind, Transport};
 use rawm_protocol::mouse::MouseParam;
 use serde::{Deserialize, Serialize};
 
-/// Direction of a logged HID report.
+/// Category / direction of a captured diagnostic or HID packet entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PacketDirection {
-    /// Outbound host-to-device packet.
+    /// Outbound host-to-device HID packet.
     Tx,
-    /// Inbound device-to-host packet.
+    /// Inbound device-to-host HID packet.
     Rx,
+    /// IPC request/response trace (Developer mode).
+    Ipc,
+    /// Window focus or process watcher event (Developer mode).
+    Watcher,
+    /// Auto-profile switch decision or profile apply (Developer mode).
+    Profile,
+    /// Daemon/system/tray/log event (Developer mode).
+    System,
 }
 
 /// One HID packet event displayed in the Debug tab.

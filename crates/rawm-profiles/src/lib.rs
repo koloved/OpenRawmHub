@@ -15,7 +15,7 @@ pub mod store;
 pub use engine::{AppIdentity, Engine, EngineInput, SwitchDecision, SwitchReason};
 pub use error::{Error, Result};
 pub use model::{
-    AppConfig, AppMatch, KeyboardSettings, Language, Lighting, Profile, Rule, RuleProfile, Theme,
-    TriggerMode,
+    AppConfig, AppMatch, DebugMode, KeyboardSettings, Language, Lighting, Profile, Rule,
+    RuleProfile, Theme, TriggerMode,
 };
 pub use store::ProfileStore;

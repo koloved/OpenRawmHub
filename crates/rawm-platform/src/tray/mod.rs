@@ -32,6 +32,12 @@ pub struct TrayState {
     pub battery_percent: Option<u8>,
     /// Whether the device reports charging.
     pub charging: bool,
+    /// Active polling rate in Hz, if known.
+    pub polling_rate_hz: Option<u16>,
+    /// Active X DPI, if known.
+    pub dpi: Option<u16>,
+    /// Short power/performance mode label (`"Office"`, `"LP"`, `"HP"`).
+    pub power_mode_label: String,
     /// Active profile identifier, if any.
     pub active_profile_id: Option<String>,
     /// Display name of the active profile.
@@ -52,20 +58,38 @@ impl TrayState {
     /// Formats the hover tooltip string.
     #[must_use]
     pub fn tooltip(&self) -> String {
-        let battery = self
-            .battery_percent
-            .map(|p| {
-                if self.charging {
-                    format!("{p}%+")
-                } else {
-                    format!("{p}%")
-                }
-            })
-            .unwrap_or_else(|| "—".to_owned());
-        format!(
-            "{} · {} · {}",
-            self.device_label, self.active_profile_label, battery
-        )
+        if !self.connected {
+            return format!("OpenRawmHub · {}", self.device_label);
+        }
+        if let Some(pct) = self.battery_percent {
+            let mut line = if self.charging {
+                format!("{pct}%+")
+            } else {
+                format!("{pct}%")
+            };
+            if let Some(hz) = self.polling_rate_hz {
+                line.push_str(&format!(" {hz}hz"));
+            }
+            if let Some(dpi) = self.dpi {
+                line.push_str(&format!(" {dpi}dpi"));
+            }
+            if !self.power_mode_label.is_empty() {
+                line.push(' ');
+                line.push_str(&self.power_mode_label);
+            }
+            return line;
+        }
+        let mut parts = vec![self.device_label.clone()];
+        if let Some(dpi) = self.dpi {
+            parts.push(format!("{dpi}dpi"));
+        }
+        if let Some(hz) = self.polling_rate_hz {
+            parts.push(format!("{hz}hz"));
+        }
+        if !self.active_profile_label.is_empty() {
+            parts.push(self.active_profile_label.clone());
+        }
+        parts.join(" · ")
     }
 }
 
@@ -73,6 +97,7 @@ impl TrayState {
 pub struct Tray {
     inner: platform::Inner,
     last_state: Option<TrayState>,
+    last_add_attempt: Option<std::time::Instant>,
 }
 
 impl Tray {
@@ -86,13 +111,22 @@ impl Tray {
         Ok(Self {
             inner: platform::Inner::new()?,
             last_state: None,
+            last_add_attempt: None,
         })
     }
 
-    /// Updates the tray tooltip, icon indicator, and menu state when changed.
+    /// Updates the tray tooltip, icon indicator, and menu state when changed,
+    /// or retries registration every 2 seconds if the shell was not ready yet.
     pub fn update(&mut self, state: &TrayState) {
-        if self.last_state.as_ref() == Some(state) {
+        let needs_retry = !self.inner.is_added()
+            && self
+                .last_add_attempt
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+        if self.last_state.as_ref() == Some(state) && !needs_retry {
             return;
+        }
+        if !self.inner.is_added() {
+            self.last_add_attempt = Some(std::time::Instant::now());
         }
         self.last_state = Some(state.clone());
         self.inner.update(state);
@@ -168,6 +202,7 @@ mod platform {
                 cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(tray_proc),
                 hInstance: instance,
+                hIcon: build_icon(None, false),
                 lpszClassName: class_name.as_ptr(),
                 ..unsafe { mem::zeroed() }
             };
@@ -175,7 +210,7 @@ mod platform {
                 RegisterClassExW(&raw const wnd_class);
             }
 
-            let hicon = build_icon(None);
+            let hicon = build_icon(None, false);
             let shared = Arc::new(Mutex::new(Shared {
                 state: TrayState {
                     device_label: "OpenRawmHub".to_owned(),
@@ -242,10 +277,14 @@ mod platform {
             })
         }
 
+        pub(super) fn is_added(&self) -> bool {
+            self.shared.lock().is_ok_and(|g| g.added)
+        }
+
         pub(super) fn update(&self, state: &TrayState) {
             let tooltip = state.tooltip();
             let mut old_icon: HICON = ptr::null_mut();
-            let new_icon = build_icon(state.battery_percent);
+            let new_icon = build_icon(state.battery_percent, state.charging);
             let mut was_added = false;
             if let Ok(mut guard) = self.shared.lock() {
                 guard.state = state.clone();
@@ -261,6 +300,9 @@ mod platform {
                 add_tray_icon(self.hwnd, new_icon, &tooltip)
             };
             if ok && let Ok(mut guard) = self.shared.lock() {
+                if !was_added {
+                    log::info!("system tray icon registered");
+                }
                 guard.added = true;
             }
             if !old_icon.is_null() {
@@ -346,9 +388,10 @@ mod platform {
         }
     }
 
-    /// Builds a DPI-aware 32-bpp ARGB tray icon from the embedded application
-    /// icon (plus an optional bottom battery indicator), with a valid 1-bpp AND mask.
-    fn build_icon(battery: Option<u8>) -> HICON {
+    /// Builds a DPI-aware 32-bpp ARGB tray icon: a clean vertical battery icon
+    /// when a wireless battery reading is available, or the embedded `OpenRawmHub`
+    /// icon otherwise, with a valid 1-bpp AND mask.
+    fn build_icon(battery: Option<u8>, charging: bool) -> HICON {
         unsafe {
             let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
             let mut bmi: BITMAPINFO = mem::zeroed();
@@ -378,7 +421,9 @@ mod platform {
 
             let pixel_count = (size * size) as usize;
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count);
-            if let Some((src, sw, sh)) = crate::icon::app_icon_rgba() {
+            if let Some(pct) = battery {
+                draw_battery_icon(pixels, size, pct, charging);
+            } else if let Some((src, sw, sh)) = crate::icon::app_icon_rgba() {
                 let scaled = crate::icon::resize_rgba(&src, sw, sh, size as u32, size as u32);
                 for (dst, px) in pixels.iter_mut().zip(scaled.as_chunks::<4>().0.iter()) {
                     *dst = (u32::from(px[3]) << 24)
@@ -388,29 +433,6 @@ mod platform {
                 }
             } else {
                 pixels.fill(0x00_00_00_00);
-            }
-
-            // Optional minimal battery bar along the bottom two pixel rows.
-            if let Some(pct) = battery {
-                let bar_y0 = (size - 3).max(0);
-                let bar_x0 = 2;
-                let bar_w = (size - 4).max(1);
-                let fill_w = ((bar_w as u32 * u32::from(pct.min(100))) + 50) / 100;
-                let bar_color = if pct <= 20 {
-                    0xFF_EE_44_44
-                } else {
-                    0xFF_34_D3_99
-                };
-                for y in bar_y0..size - 1 {
-                    for x in bar_x0..(bar_x0 + bar_w) {
-                        let idx = (y * size + x) as usize;
-                        pixels[idx] = if (x - bar_x0) < fill_w as i32 {
-                            bar_color
-                        } else {
-                            0xFF_20_24_2E
-                        };
-                    }
-                }
             }
 
             // 1-bpp AND mask, word-aligned rows (2-byte aligned).
@@ -441,6 +463,74 @@ mod platform {
                 DeleteDC(hdc);
             }
             hicon
+        }
+    }
+
+    /// Renders a crisp vertical battery icon with charge-level fill matching
+    /// typical system battery tray indicators (`pct` 0..=100).
+    fn draw_battery_icon(pixels: &mut [u32], size: i32, pct: u8, charging: bool) {
+        pixels.fill(0x00_00_00_00);
+        let pad_x = (size / 5).max(3);
+        let x0 = pad_x;
+        let x1 = (size - pad_x).max(x0 + 6);
+        let cap_h = (size / 10).max(1);
+        let y0 = cap_h + 1;
+        let y1 = (size - 1).max(y0 + 6);
+        let cap_w = ((x1 - x0) / 2).max(2);
+        let cap_x0 = x0 + (x1 - x0 - cap_w) / 2;
+        let cap_x1 = cap_x0 + cap_w;
+
+        let cap_color = 0xFF_B4_BC_C8;
+        let rim_color = 0xFF_8E_97_A4;
+        let well_color = 0xFF_1B_1F_29;
+        let fill_color = if pct <= 20 {
+            0xFF_EF_44_44
+        } else if pct <= 40 {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_76_D9_3B
+        };
+
+        for y in 1..y0 {
+            for x in cap_x0..cap_x1 {
+                pixels[(y * size + x) as usize] = cap_color;
+            }
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let border = x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1;
+                pixels[(y * size + x) as usize] = if border { rim_color } else { well_color };
+            }
+        }
+        let inner_y0 = y0 + 1;
+        let inner_y1 = y1 - 1;
+        let inner_h = (inner_y1 - inner_y0).max(1);
+        let filled_h = ((inner_h as u32 * u32::from(pct.min(100))) + 50) / 100;
+        let fill_top = inner_y1 - (filled_h as i32).min(inner_h);
+        for y in fill_top..inner_y1 {
+            for x in (x0 + 1)..(x1 - 1) {
+                pixels[(y * size + x) as usize] = fill_color;
+            }
+        }
+        // Subtle `+` polarity indicator near the top of the battery well (or gold dot when charging).
+        let mid_x = (x0 + x1) / 2;
+        let plus_y = (inner_y0 + 2).min(inner_y1 - 2);
+        let mark_color = if charging {
+            0xFF_FF_EB_3B
+        } else {
+            0xFF_FF_FF_FF
+        };
+        for dx in -1..=1 {
+            let px = mid_x + dx;
+            if px > x0 && px < x1 - 1 {
+                pixels[(plus_y * size + px) as usize] = mark_color;
+            }
+        }
+        for dy in -1..=1 {
+            let py = plus_y + dy;
+            if py > y0 && py < y1 - 1 {
+                pixels[(py * size + mid_x) as usize] = mark_color;
+            }
         }
     }
 
@@ -815,6 +905,10 @@ mod platform {
             })
         }
 
+        pub(super) fn is_added(&self) -> bool {
+            true
+        }
+
         pub(super) fn update(&self, state: &TrayState) {
             if let Ok(mut g) = self.state.lock() {
                 *g = state.clone();
@@ -874,6 +968,10 @@ mod platform {
                 pause_id: pause.id().clone(),
                 exit_id: exit.id().clone(),
             })
+        }
+
+        pub(super) fn is_added(&self) -> bool {
+            true
         }
 
         pub(super) fn update(&self, state: &TrayState) {

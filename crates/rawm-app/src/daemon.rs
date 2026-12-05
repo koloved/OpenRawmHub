@@ -10,12 +10,16 @@ use rawm_platform::{
     AppPaths, InstanceLock, Tray, TrayCommand, TrayState, WatchEvent, Watcher,
     focus_existing_window,
 };
-use rawm_profiles::{AppConfig, Engine, EngineInput, Profile, ProfileStore, SwitchDecision};
+use rawm_profiles::{
+    AppConfig, DebugMode, Engine, EngineInput, Lighting, Profile, ProfileStore, SwitchDecision,
+};
+use rawm_protocol::buttons::MouseKeyMap;
+use rawm_protocol::mouse::MouseParam;
 
 use crate::cli::Args;
 use crate::device::{DeviceSession, FLASH_DEBOUNCE};
 use crate::error::{Error, Result};
-use crate::ipc::{DaemonState, PacketLogEntry, Request, Response, Server, Stream};
+use crate::ipc::{DaemonState, PacketDirection, PacketLogEntry, Request, Response, Server, Stream};
 
 /// How often the daemon wakes up to service the Win32 message queue / devices.
 #[cfg(windows)]
@@ -26,8 +30,17 @@ const TICK: Duration = Duration::from_millis(250);
 /// Name of the single-instance lock.
 const LOCK_NAME: &str = "openrawmhub-daemon";
 
-/// Maximum HID packet log entries kept in RAM for the Debug tab.
-const MAX_PACKET_LOG: usize = 250;
+/// Maximum packet/diagnostic entries kept in RAM for the Debug tab.
+const MAX_PACKET_LOG: usize = 500;
+
+struct DeviceBaseline {
+    device_id: String,
+    model_id: String,
+    param: MouseParam,
+    keys: MouseKeyMap,
+    lighting: Lighting,
+    sleep_time: u16,
+}
 
 enum DaemonEvent {
     Ipc(Request, Sender<Response>),
@@ -41,6 +54,7 @@ pub struct Daemon {
     engine: Engine,
     transport: Box<dyn HidTransport>,
     sessions: Vec<DeviceSession>,
+    pre_rule_baselines: Vec<DeviceBaseline>,
     profiles_cache: Vec<(String, String)>,
     packet_log: VecDeque<PacketLogEntry>,
     tray: Option<Tray>,
@@ -66,6 +80,7 @@ impl Daemon {
         let store = ProfileStore::new(paths.root());
         store.ensure_dirs()?;
         let config = store.load_config()?;
+        sync_log_level(&config, args.debug);
         let engine = Engine::new(config.clone());
         let transport: Box<dyn HidTransport> = if args.mock {
             Box::new(MockTransport::with_default_devices())
@@ -80,6 +95,7 @@ impl Daemon {
             engine,
             transport,
             sessions: Vec::new(),
+            pre_rule_baselines: Vec::new(),
             profiles_cache: Vec::new(),
             packet_log: VecDeque::with_capacity(MAX_PACKET_LOG),
             tray: None,
@@ -253,14 +269,59 @@ impl Daemon {
     }
 
     fn drain_packet_logs(&mut self) {
+        let mut drained = Vec::new();
         for session in &mut self.sessions {
-            for entry in session.take_packets() {
-                if self.packet_log.len() >= MAX_PACKET_LOG {
-                    self.packet_log.pop_front();
-                }
-                self.packet_log.push_back(entry);
+            drained.extend(session.take_packets());
+        }
+        for entry in drained {
+            self.push_debug_entry(entry);
+        }
+        let dev = self.developer_trace_enabled();
+        for rec in rawm_platform::logging::drain_recent() {
+            if dev || rec.level == "WARN" || rec.level == "ERROR" {
+                self.push_debug_entry(PacketLogEntry {
+                    unix_ms: rec.unix_ms,
+                    direction: PacketDirection::System,
+                    device: rec.level,
+                    summary: rec.target,
+                    hex: rec.message,
+                });
             }
         }
+    }
+
+    fn push_debug_entry(&mut self, entry: PacketLogEntry) {
+        if self.packet_log.len() >= MAX_PACKET_LOG {
+            self.packet_log.pop_front();
+        }
+        self.packet_log.push_back(entry);
+    }
+
+    fn developer_trace_enabled(&self) -> bool {
+        self.args.debug || self.config.debug_mode == DebugMode::Developer
+    }
+
+    fn trace_dev(
+        &mut self,
+        direction: PacketDirection,
+        device: impl Into<String>,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        if !self.developer_trace_enabled() {
+            return;
+        }
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.push_debug_entry(PacketLogEntry {
+            unix_ms,
+            direction,
+            device: device.into(),
+            summary: summary.into(),
+            hex: detail.into(),
+        });
     }
 
     fn flush_pending_flash(&mut self) {
@@ -289,7 +350,20 @@ impl Daemon {
     fn handle(&mut self, event: DaemonEvent) {
         match event {
             DaemonEvent::Ipc(request, reply) => {
+                let req_label = describe_request(&request);
+                let is_poll = matches!(
+                    request,
+                    Request::Ping | Request::GetState | Request::GetConfig | Request::GetDebugLog
+                );
                 let response = self.handle_request(request);
+                if !is_poll {
+                    let resp_label = match &response {
+                        Response::Ok => "Ok".to_owned(),
+                        Response::Error { message } => format!("Error({message})"),
+                        _ => "Data".to_owned(),
+                    };
+                    self.trace_dev(PacketDirection::Ipc, "IPC", req_label, resp_label);
+                }
                 self.drain_packet_logs();
                 self.refresh_state();
                 let _ = reply.send(response);
@@ -298,6 +372,16 @@ impl Daemon {
     }
 
     fn handle_watch(&mut self, event: WatchEvent) {
+        self.trace_dev(
+            PacketDirection::Watcher,
+            "Watcher",
+            match &event {
+                WatchEvent::FocusChanged(_) => "FocusChanged",
+                WatchEvent::ProcessStarted(_) => "ProcessStarted",
+                WatchEvent::ProcessExited(_) => "ProcessExited",
+            },
+            format!("{event:?}"),
+        );
         let input = match event {
             WatchEvent::FocusChanged(identity) => EngineInput::FocusChanged(identity),
             WatchEvent::ProcessStarted(identity) => EngineInput::ProcessStarted(identity),
@@ -309,6 +393,15 @@ impl Daemon {
     }
 
     fn handle_hotplug(&mut self, event: HotplugEvent) {
+        self.trace_dev(
+            PacketDirection::System,
+            "Hotplug",
+            match &event {
+                HotplugEvent::Arrived(_) => "DeviceArrived",
+                HotplugEvent::Removed(_) => "DeviceRemoved",
+            },
+            format!("{event:?}"),
+        );
         match event {
             HotplugEvent::Arrived(info) => {
                 if info.is_rawm()
@@ -369,12 +462,63 @@ impl Daemon {
             decision.rule_id,
             decision.profile_ids
         );
+        self.trace_dev(
+            PacketDirection::Profile,
+            "Engine",
+            format!("{:?}", decision.reason),
+            format!(
+                "rule={:?} profiles={:?}",
+                decision.rule_id, decision.profile_ids
+            ),
+        );
+
+        // Capture each connected device's pre-rule RAM settings once when entering
+        // a rule so reverting cleanly restores devices even without a saved default.
+        if decision.rule_id.is_some() && self.pre_rule_baselines.is_empty() {
+            self.pre_rule_baselines = self
+                .sessions
+                .iter()
+                .map(|s| DeviceBaseline {
+                    device_id: s.info.stable_id(),
+                    model_id: s.model.id.to_owned(),
+                    param: s.param.clone(),
+                    keys: s.keys,
+                    lighting: s.lighting,
+                    sleep_time: s.sleep_time,
+                })
+                .collect();
+        }
+
+        let mut covered_models = Vec::new();
         for id in &decision.profile_ids {
             match self.store.load(id) {
-                Ok(profile) => self.apply_profile(&profile),
+                Ok(profile) => {
+                    covered_models.push(profile.model_id.clone());
+                    let _ = self.apply_profile(&profile);
+                }
                 Err(error) => log::warn!("cannot load profile {id}: {error}"),
             }
         }
+
+        if decision.rule_id.is_none() {
+            let baselines = std::mem::take(&mut self.pre_rule_baselines);
+            for baseline in baselines {
+                if covered_models.contains(&baseline.model_id) {
+                    continue;
+                }
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.info.stable_id() == baseline.device_id)
+                {
+                    let _ = session.write_param(baseline.param);
+                    let _ = session.write_keys(baseline.keys);
+                    let _ = session.write_lighting(baseline.lighting);
+                    let _ = session.write_sleep_time(baseline.sleep_time);
+                }
+            }
+        }
+
         self.state.active_rule = decision.rule_id.clone();
         self.state.active_rule_name = decision.rule_id.as_ref().and_then(|rule_id| {
             self.config
@@ -389,11 +533,13 @@ impl Daemon {
         }
     }
 
-    fn apply_profile(&mut self, profile: &Profile) {
+    fn apply_profile(&mut self, profile: &Profile) -> bool {
+        let mut applied_any = false;
         for session in &mut self.sessions {
             if session.model.id != profile.model_id {
                 continue;
             }
+            applied_any = true;
             // Auto-profile switches write to device RAM only: `0x34` is never
             // sent here, so the onboard flash profile is preserved.
             if let Some(param) = profile.mouse.clone()
@@ -417,8 +563,11 @@ impl Daemon {
                 log::warn!("cannot apply sleep time: {error}");
             }
         }
-        self.state.active_profile = Some(profile.id.clone());
-        self.state.active_profile_name = Some(profile.name.clone());
+        if applied_any {
+            self.state.active_profile = Some(profile.id.clone());
+            self.state.active_profile_name = Some(profile.name.clone());
+        }
+        applied_any
     }
 
     fn handle_request(&mut self, request: Request) -> Response {
@@ -447,8 +596,16 @@ impl Daemon {
             },
             Request::ApplyProfile { id } => match self.store.load(&id) {
                 Ok(profile) => {
-                    self.apply_profile(&profile);
-                    Response::Ok
+                    if self.apply_profile(&profile) {
+                        Response::Ok
+                    } else {
+                        Response::Error {
+                            message: format!(
+                                "no connected device matches profile model {}",
+                                profile.model_id
+                            ),
+                        }
+                    }
                 }
                 Err(error) => Response::Error {
                     message: error.to_string(),
@@ -457,6 +614,10 @@ impl Daemon {
             Request::SaveProfile { profile } => match self.store.save(&profile) {
                 Ok(()) => {
                     self.refresh_profiles_cache();
+                    if self.engine.active_rule().is_none() {
+                        self.state.active_profile = Some(profile.id.clone());
+                        self.state.active_profile_name = Some(profile.name.clone());
+                    }
                     Response::Ok
                 }
                 Err(error) => Response::Error {
@@ -474,6 +635,7 @@ impl Daemon {
             },
             Request::SetConfig { config } => {
                 self.config = *config;
+                sync_log_level(&self.config, self.args.debug);
                 self.persist_config();
                 if let Some(decision) = self.engine.set_config(self.config.clone()) {
                     self.apply_decision(decision);
@@ -593,6 +755,15 @@ impl Daemon {
                     .unwrap_or_else(|| "No device".to_owned()),
                 battery_percent: primary.and_then(|session| session.battery_percent),
                 charging: primary.is_some_and(|session| session.charging),
+                polling_rate_hz: primary.map(|session| session.param.polling_rate),
+                dpi: primary.map(|session| session.param.cpi_x),
+                power_mode_label: primary
+                    .map(|session| match session.param.power_mode {
+                        1 => "LP".to_owned(),
+                        2 => "HP".to_owned(),
+                        _ => "Office".to_owned(),
+                    })
+                    .unwrap_or_default(),
                 active_profile_id: self.state.active_profile.clone(),
                 active_profile_label: self
                     .state
@@ -633,6 +804,48 @@ impl Daemon {
             Ok(child) => self.ui_child = Some(child),
             Err(error) => log::warn!("cannot start the UI: {error}"),
         }
+    }
+}
+
+fn sync_log_level(config: &AppConfig, cli_debug: bool) {
+    let level = if cli_debug || config.debug_mode == DebugMode::Developer {
+        log::LevelFilter::Debug
+    } else if config.debug_mode == DebugMode::Standard || config.debug_tab {
+        log::LevelFilter::Info
+    } else {
+        log::LevelFilter::Warn
+    };
+    rawm_platform::logging::set_level(level);
+}
+
+fn describe_request(request: &Request) -> String {
+    match request {
+        Request::Ping => "Ping".to_owned(),
+        Request::OpenUi => "OpenUi".to_owned(),
+        Request::GetState => "GetState".to_owned(),
+        Request::GetConfig => "GetConfig".to_owned(),
+        Request::ListProfiles => "ListProfiles".to_owned(),
+        Request::ApplyProfile { id } => format!("ApplyProfile({id})"),
+        Request::SaveProfile { profile } => format!("SaveProfile({})", profile.id),
+        Request::DeleteProfile { id } => format!("DeleteProfile({id})"),
+        Request::SetConfig { .. } => "SetConfig".to_owned(),
+        Request::SetDpi { dpi_x, dpi_y, .. } => format!("SetDpi({dpi_x}x{dpi_y})"),
+        Request::SetPollingRate { rate, .. } => format!("SetPollingRate({rate})"),
+        Request::SetMouseParam { param, .. } => {
+            format!(
+                "SetMouseParam(dpi={}, {}hz)",
+                param.cpi_x, param.polling_rate
+            )
+        }
+        Request::SetSleepTime { seconds, .. } => format!("SetSleepTime({seconds}s)"),
+        Request::SetLighting { lighting, .. } => format!("SetLighting(mode={})", lighting.mode),
+        Request::SetButtons { .. } => "SetButtons".to_owned(),
+        Request::GetDebugLog => "GetDebugLog".to_owned(),
+        Request::ClearDebugLog => "ClearDebugLog".to_owned(),
+        Request::SaveToOnboard { .. } => "SaveToOnboard(0x34)".to_owned(),
+        Request::Restore { .. } => "Restore".to_owned(),
+        Request::Reboot { .. } => "Reboot".to_owned(),
+        Request::Shutdown => "Shutdown".to_owned(),
     }
 }
 

@@ -144,15 +144,15 @@ mod platform {
 #[allow(unsafe_code)]
 mod platform {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
     };
 
     use super::Stream;
@@ -311,25 +311,39 @@ mod platform {
 
     pub(super) fn connect(endpoint: &str) -> Result<Box<dyn Stream>> {
         let name = to_wide(endpoint);
-        // SAFETY: `name` is NUL-terminated and outlives the call.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(Error::DaemonNotRunning);
+        for _ in 0..8 {
+            // SAFETY: `name` is NUL-terminated and outlives the call.
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(Box::new(PipeStream {
+                    handle,
+                    buffer: Vec::new(),
+                    owns_handle: true,
+                }));
+            }
+            // SAFETY: thread-local OS last error.
+            let err = unsafe { GetLastError() };
+            if err != ERROR_PIPE_BUSY {
+                return Err(Error::DaemonNotRunning);
+            }
+            // All server instances are temporarily busy while the daemon
+            // finishes cycling `ConnectNamedPipe`; wait briefly and retry.
+            // SAFETY: `name` is NUL-terminated.
+            let waited = unsafe { WaitNamedPipeW(name.as_ptr(), 250) };
+            if waited == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
         }
-        Ok(Box::new(PipeStream {
-            handle,
-            buffer: Vec::new(),
-            owns_handle: true,
-        }))
+        Err(Error::Ipc("named pipe busy".to_owned()))
     }
 }

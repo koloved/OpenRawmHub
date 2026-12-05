@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2234" />
+      <stop offset="55%" stop-color="#0F1420" />
+      <stop offset="100%" stop-color="#090C14" />
+    </linearGradient>
+
+    <radialGradient id="ambientGlow" cx="50%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.28" />
+      <stop offset="65%" stop-color="#1D4ED8" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0F1420" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="rimGrad" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.45" />
+      <stop offset="40%" stop-color="#334155" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.7" />
+    </linearGradient>
+
+    <linearGradient id="leftShardGrad" x1="115" y1="180" x2="210" y2="415" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="50%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+
+    <linearGradient id="rightTopGrad" x1="155" y1="105" x2="405" y2="275" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="55%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1E40AF" />
+    </linearGradient>
+
+    <linearGradient id="rightBotGrad" x1="265" y1="220" x2="395" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+  </defs>
+
+  <rect x="32" y="32" width="448" height="448" rx="108" fill="url(#bgGrad)" />
+  <rect x="32" y="32" width="448" height="448" rx="108" fill="url(#ambientGlow)" />
+  <rect x="34" y="34" width="444" height="444" rx="106" stroke="url(#rimGrad)" stroke-width="4" />
+
+  <polygon points="172.4,174.9 240.8,220.5 116.7,408.0" fill="url(#leftShardGrad)" />
+  <polygon points="172.4,174.9 240.8,220.5 116.7,408.0" stroke="#93C5FD" stroke-opacity="0.35" stroke-width="1.5" stroke-linejoin="round" />
+
+  <polygon points="314.3,200.3 319.3,286.4 380.1,408.0 253.5,281.3" fill="url(#rightBotGrad)" />
+  <polygon points="157.2,104.0 395.3,185.1 319.3,286.4 314.3,200.3" fill="url(#rightTopGrad)" />
+  <polygon points="157.2,104.0 395.3,185.1 319.3,286.4 380.1,408.0 253.5,281.3 314.3,200.3" stroke="#93C5FD" stroke-opacity="0.35" stroke-width="1.5" stroke-linejoin="round" />
+</svg>

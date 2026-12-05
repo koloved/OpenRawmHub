@@ -9,16 +9,20 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
-use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::mouse;
+use iced::widget::{
+    button, column, container, mouse_area, pick_list, row, scrollable, svg, text, text_input,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task,
-    Theme, border, clipboard, stream, theme,
+    Theme, border, clipboard, stream, theme, window,
 };
 use rawm_platform::{
-    DiscoveredApp, browse_executable, discover_installed_apps, system_prefers_dark,
+    AppPaths, DiscoveredApp, browse_executable, discover_installed_apps, system_prefers_dark,
 };
 use rawm_profiles::{
-    AppConfig, Language, Lighting, Profile, Rule, RuleProfile, Theme as ThemeChoice, TriggerMode,
+    AppConfig, DebugMode, Language, Lighting, Profile, Rule, RuleProfile, Theme as ThemeChoice,
+    TriggerMode,
 };
 use rawm_protocol::buttons::{Action, MouseButton, MouseKeyMap};
 use rawm_protocol::capability::{DeviceCapability, Lod, PowerMode, SA_MH01};
@@ -33,11 +37,35 @@ use crate::ipc::{
 use style::{
     ACCENT_PRESETS, Tokens, accent_button, card, compact_card, divider, hspace, neutral_button,
     pill_badge, pill_toggle, segmented_button, sidebar_nav_button, stage_color, themed_slider,
-    toggle_row, vspace, with_tooltip,
+    titlebar_button, toggle_row, vspace, with_tooltip,
 };
+
+const APP_SVG_BYTES: &[u8] = include_bytes!("../../../../assets/openrawmhub.svg");
 
 /// Delay before slider / DPI edits flush to the daemon over IPC.
 const UI_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Filter applied to the in-app Debug & Developer diagnostic view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugFilter {
+    All,
+    Hid,
+    Trace,
+    Ipc,
+    System,
+}
+
+impl DebugFilter {
+    fn matches(self, dir: PacketDirection) -> bool {
+        match self {
+            Self::All => true,
+            Self::Hid => matches!(dir, PacketDirection::Tx | PacketDirection::Rx),
+            Self::Trace => matches!(dir, PacketDirection::Watcher | PacketDirection::Profile),
+            Self::Ipc => matches!(dir, PacketDirection::Ipc),
+            Self::System => matches!(dir, PacketDirection::System),
+        }
+    }
+}
 
 /// Active navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +198,13 @@ impl fmt::Display for ProfileOption {
 /// UI messages.
 #[derive(Debug, Clone)]
 pub enum Message {
+    // Window chrome (Discord-style frameless)
+    TitlePress,
+    MinimizeWindow,
+    MaximizeWindow,
+    CloseWindow,
+    ResizeWindow(window::Direction),
+    // Navigation & Sync
     Tab(Tab),
     Device(usize),
     Refresh,
@@ -207,6 +242,7 @@ pub enum Message {
     UpdateProfile(String),
     DeleteProfile(String),
     SaveProfile,
+    CreateDefaultProfile,
     SaveOnboard,
     Restore,
     Reboot,
@@ -236,6 +272,9 @@ pub enum Message {
     Notifications(bool),
     Pause(bool),
     ShowDebug(bool),
+    SetDebugMode(DebugMode),
+    SetDebugFilter(DebugFilter),
+    ToggleDebugLive,
     ClearDebug,
     CopyDebug,
 }
@@ -256,6 +295,12 @@ pub struct App {
     packets: Vec<PacketLogEntry>,
     copied_notice: bool,
     mock: bool,
+    title_icon: svg::Handle,
+    last_title_click: Option<Instant>,
+    debug_filter: DebugFilter,
+    debug_live: bool,
+    log_path_display: String,
+    save_feedback_until: Option<Instant>,
     // Active device editable parameters
     param: MouseParam,
     active_stage: usize,
@@ -287,6 +332,9 @@ impl App {
     /// Creates the window state and loads the daemon snapshot.
     #[must_use]
     pub fn new(mock: bool, debug_flag: bool) -> Self {
+        let log_path_display = AppPaths::discover()
+            .map(|p| p.log_file().display().to_string())
+            .unwrap_or_default();
         let mut app = Self {
             lang: Lang::system(),
             system_dark: system_prefers_dark(),
@@ -302,6 +350,12 @@ impl App {
             packets: Vec::new(),
             copied_notice: false,
             mock,
+            title_icon: svg::Handle::from_memory(APP_SVG_BYTES),
+            last_title_click: None,
+            debug_filter: DebugFilter::All,
+            debug_live: true,
+            log_path_display,
+            save_feedback_until: None,
             param: MouseParam::default(),
             active_stage: 1,
             link_xy: true,
@@ -359,7 +413,7 @@ impl App {
     }
 
     fn debug_visible(&self) -> bool {
-        self.debug_flag || self.config.debug_tab
+        self.debug_flag || self.config.debug_tab || self.config.debug_mode != DebugMode::Off
     }
 
     fn reload(&mut self, sync_controls: bool) {
@@ -545,17 +599,43 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if self.debounce_deadline.is_some() || self.flash_poll_until.is_some() {
+        if self.debounce_deadline.is_some()
+            || self.flash_poll_until.is_some()
+            || self.save_feedback_until.is_some()
+        {
             return Subscription::run(tick_100ms_stream);
         }
-        if self.tab == Tab::Debug {
-            return Subscription::run(debug_1000ms_stream);
+        if self.tab == Tab::Debug && self.debug_live {
+            return Subscription::run(debug_400ms_stream);
         }
         Subscription::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::TitlePress => {
+                let now = Instant::now();
+                let is_double = self
+                    .last_title_click
+                    .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(320));
+                self.last_title_click = if is_double { None } else { Some(now) };
+                if is_double {
+                    return window::latest().and_then(window::toggle_maximize);
+                }
+                return window::latest().and_then(window::drag);
+            }
+            Message::MinimizeWindow => {
+                return window::latest().and_then(|id| window::minimize(id, true));
+            }
+            Message::MaximizeWindow => {
+                return window::latest().and_then(window::toggle_maximize);
+            }
+            Message::CloseWindow => {
+                return window::latest().and_then(window::close);
+            }
+            Message::ResizeWindow(dir) => {
+                return window::latest().and_then(move |id| window::drag_resize(id, dir));
+            }
             Message::Tab(tab) => {
                 self.tab = tab;
                 self.copied_notice = false;
@@ -568,11 +648,17 @@ impl App {
             Message::Refresh => self.reload(true),
             Message::Tick => {
                 self.flush_debounced();
+                let now = Instant::now();
                 if let Some(until) = self.flash_poll_until
-                    && Instant::now() >= until
+                    && now >= until
                 {
                     self.flash_poll_until = None;
                     self.reload(false);
+                }
+                if let Some(until) = self.save_feedback_until
+                    && now >= until
+                {
+                    self.save_feedback_until = None;
                 }
             }
             Message::PollDebug => self.reload_debug_log(),
@@ -712,7 +798,8 @@ impl App {
                 }
             }
             Message::DeleteProfile(id) => self.send(Request::DeleteProfile { id }),
-            Message::SaveProfile => self.save_new_profile(),
+            Message::SaveProfile => self.save_new_profile(false),
+            Message::CreateDefaultProfile => self.save_new_profile(true),
             Message::SaveOnboard => {
                 if let Some(device) = self.device_id() {
                     self.send(Request::SaveToOnboard { device });
@@ -849,10 +936,32 @@ impl App {
             }
             Message::ShowDebug(value) => {
                 self.config.debug_tab = value;
-                if !value && !self.debug_flag && self.tab == Tab::Debug {
+                if value && self.config.debug_mode == DebugMode::Off {
+                    self.config.debug_mode = DebugMode::Standard;
+                } else if !value && !self.debug_flag {
+                    self.config.debug_mode = DebugMode::Off;
+                    if self.tab == Tab::Debug {
+                        self.tab = Tab::Performance;
+                    }
+                }
+                self.persist_config();
+            }
+            Message::SetDebugMode(mode) => {
+                self.config.debug_mode = mode;
+                self.config.debug_tab = mode != DebugMode::Off;
+                if mode == DebugMode::Off && !self.debug_flag && self.tab == Tab::Debug {
                     self.tab = Tab::Performance;
                 }
                 self.persist_config();
+            }
+            Message::SetDebugFilter(filter) => {
+                self.debug_filter = filter;
+            }
+            Message::ToggleDebugLive => {
+                self.debug_live = !self.debug_live;
+                if self.debug_live {
+                    self.reload_debug_log();
+                }
             }
             Message::ClearDebug => {
                 let _ = call(&Request::ClearDebugLog);
@@ -863,10 +972,15 @@ impl App {
                 let text_dump = self
                     .packets
                     .iter()
+                    .filter(|p| self.debug_filter.matches(p.direction))
                     .map(|p| {
                         let dir = match p.direction {
                             PacketDirection::Tx => "TX",
                             PacketDirection::Rx => "RX",
+                            PacketDirection::Ipc => "IPC",
+                            PacketDirection::Watcher => "WATCH",
+                            PacketDirection::Profile => "PROF",
+                            PacketDirection::System => "SYS",
                         };
                         format!(
                             "[{}] {} {} | {} | {}",
@@ -882,20 +996,26 @@ impl App {
         Task::none()
     }
 
-    fn save_new_profile(&mut self) {
-        let name = if self.profile_name.trim().is_empty() {
-            "Profile".to_owned()
-        } else {
-            self.profile_name.trim().to_owned()
-        };
+    fn save_new_profile(&mut self, default_for_device: bool) {
         let Some(device) = self.current_device() else {
             return;
         };
-        let mut profile = Profile::new(
-            rawm_profiles::model::slugify(&name),
-            name,
-            device.model_id.clone(),
-        );
+        let short_model = short_model_name(&device.model_name);
+        let (id, name) = if default_for_device {
+            (
+                rawm_profiles::model::slugify(&format!("{}-default", device.model_id)),
+                format!("Default ({short_model})"),
+            )
+        } else {
+            let trimmed = self.profile_name.trim();
+            let name = if trimmed.is_empty() {
+                format!("{short_model} Profile")
+            } else {
+                trimmed.to_owned()
+            };
+            (rawm_profiles::model::slugify(&name), name)
+        };
+        let mut profile = Profile::new(id, name, device.model_id.clone());
         profile.mouse = Some(self.param.clone());
         profile.buttons = Some(self.buttons);
         profile.lighting = Some(self.lighting);
@@ -903,7 +1023,10 @@ impl App {
         self.send(Request::SaveProfile {
             profile: Box::new(profile),
         });
-        self.profile_name.clear();
+        if !default_for_device {
+            self.profile_name.clear();
+        }
+        self.save_feedback_until = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn add_rule_for(&mut self, name: String, exe: String) {
@@ -1783,14 +1906,18 @@ impl App {
                 .map(|m| format!("{} DPI · {} Hz", m.cpi_x, m.polling_rate))
                 .unwrap_or_else(|| profile.model_id.clone());
 
+            let model_label = find_model_by_id(&profile.model_id)
+                .map(|m| short_model_name(m.name))
+                .unwrap_or_else(|| profile.model_id.clone());
             let mut row_items = row![
                 text(profile.name.clone()).size(12).color(tokens.text),
+                pill_badge(&model_label, tokens.control_bg, tokens.text_muted, false),
                 text(summary)
                     .size(11)
                     .font(Font::MONOSPACE)
                     .color(tokens.text_muted),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center);
 
             if is_active {
@@ -1835,9 +1962,10 @@ impl App {
             profile_list = profile_list.push(row_items.padding(Padding::from([2, 0])));
         }
 
-        let save_row = row![
+        let mut save_row = row![
             text_input(self.t("label.name"), &self.profile_name)
                 .on_input(Message::ProfileName)
+                .on_submit(Message::SaveProfile)
                 .size(12),
             accent_button(
                 tokens,
@@ -1846,9 +1974,31 @@ impl App {
                 [6, 12],
                 Message::SaveProfile,
             ),
+            with_tooltip(
+                tokens,
+                neutral_button(
+                    tokens,
+                    self.t("label.create_default"),
+                    12,
+                    [6, 10],
+                    Some(Message::CreateDefaultProfile),
+                ),
+                self.t("tip.create_default"),
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        if self.save_feedback_until.is_some() {
+            save_row = save_row.push(pill_badge(
+                self.t("status.saved"),
+                Color {
+                    a: 0.16,
+                    ..tokens.success
+                },
+                tokens.success,
+                true,
+            ));
+        }
 
         root = root.push(card(
             tokens,
@@ -2323,6 +2473,38 @@ impl App {
                     ),
                     self.t("tip.show_debug"),
                 ),
+                divider(tokens),
+                with_tooltip(
+                    tokens,
+                    row![
+                        text(self.t("debug.mode")).size(12).color(tokens.text),
+                        hspace(),
+                        segmented_button(
+                            tokens,
+                            self.t("debug.mode.off"),
+                            self.config.debug_mode == DebugMode::Off,
+                            false,
+                            Message::SetDebugMode(DebugMode::Off),
+                        ),
+                        segmented_button(
+                            tokens,
+                            self.t("debug.mode.standard"),
+                            self.config.debug_mode == DebugMode::Standard,
+                            false,
+                            Message::SetDebugMode(DebugMode::Standard),
+                        ),
+                        segmented_button(
+                            tokens,
+                            self.t("debug.mode.developer"),
+                            self.config.debug_mode == DebugMode::Developer,
+                            false,
+                            Message::SetDebugMode(DebugMode::Developer),
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    self.t("tip.debug_mode"),
+                ),
             ]
             .spacing(6),
         );
@@ -2333,16 +2515,40 @@ impl App {
     }
 
     fn debug_tab(&self, tokens: Tokens) -> Element<'_, Message> {
-        let header = row![
+        let mode_row = with_tooltip(
+            tokens,
+            row![
+                segmented_button(
+                    tokens,
+                    self.t("debug.mode.standard"),
+                    self.config.debug_mode != DebugMode::Developer && !self.debug_flag,
+                    false,
+                    Message::SetDebugMode(DebugMode::Standard),
+                ),
+                segmented_button(
+                    tokens,
+                    self.t("debug.mode.developer"),
+                    self.debug_flag || self.config.debug_mode == DebugMode::Developer,
+                    false,
+                    Message::SetDebugMode(DebugMode::Developer),
+                ),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+            self.t("tip.debug_mode"),
+        );
+
+        let top_controls = row![
             text(self.t("debug.title"))
                 .size(12)
                 .color(tokens.text_muted),
             hspace(),
+            mode_row,
             neutral_button(
                 tokens,
                 self.t("label.refresh"),
                 11,
-                [4, 10],
+                [4, 9],
                 Some(Message::PollDebug),
             ),
             neutral_button(
@@ -2353,30 +2559,103 @@ impl App {
                     self.t("debug.copy")
                 },
                 11,
-                [4, 10],
+                [4, 9],
                 Some(Message::CopyDebug),
             ),
             neutral_button(
                 tokens,
                 self.t("debug.clear"),
                 11,
-                [4, 10],
+                [4, 9],
                 Some(Message::ClearDebug),
             ),
         ]
         .spacing(6)
-        .align_y(Alignment::Center)
+        .align_y(Alignment::Center);
+
+        let filter_row = row![
+            segmented_button(
+                tokens,
+                self.t("debug.filter.all"),
+                self.debug_filter == DebugFilter::All,
+                false,
+                Message::SetDebugFilter(DebugFilter::All),
+            ),
+            segmented_button(
+                tokens,
+                self.t("debug.filter.hid"),
+                self.debug_filter == DebugFilter::Hid,
+                false,
+                Message::SetDebugFilter(DebugFilter::Hid),
+            ),
+            segmented_button(
+                tokens,
+                self.t("debug.filter.trace"),
+                self.debug_filter == DebugFilter::Trace,
+                false,
+                Message::SetDebugFilter(DebugFilter::Trace),
+            ),
+            segmented_button(
+                tokens,
+                self.t("debug.filter.ipc"),
+                self.debug_filter == DebugFilter::Ipc,
+                false,
+                Message::SetDebugFilter(DebugFilter::Ipc),
+            ),
+            segmented_button(
+                tokens,
+                self.t("debug.filter.system"),
+                self.debug_filter == DebugFilter::System,
+                false,
+                Message::SetDebugFilter(DebugFilter::System),
+            ),
+            hspace(),
+            segmented_button(
+                tokens,
+                if self.debug_live {
+                    "Live ●"
+                } else {
+                    "Paused"
+                },
+                self.debug_live,
+                false,
+                Message::ToggleDebugLive,
+            ),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        let header = column![
+            top_controls,
+            filter_row,
+            text(format!(
+                "{}: {}",
+                self.t("debug.log_file"),
+                self.log_path_display
+            ))
+            .size(10)
+            .font(Font::MONOSPACE)
+            .color(tokens.text_muted),
+        ]
+        .spacing(6)
         .into();
 
+        let filtered: Vec<&PacketLogEntry> = self
+            .packets
+            .iter()
+            .rev()
+            .filter(|entry| self.debug_filter.matches(entry.direction))
+            .collect();
+
         let mut list = column![].spacing(4);
-        if self.packets.is_empty() {
+        if filtered.is_empty() {
             list = list.push(
                 text(self.t("debug.empty"))
                     .size(12)
                     .color(tokens.text_muted),
             );
         }
-        for entry in self.packets.iter().rev() {
+        for entry in filtered {
             let (dir_label, dir_bg, dir_fg) = match entry.direction {
                 PacketDirection::Tx => ("TX", tokens.accent_soft, tokens.accent),
                 PacketDirection::Rx => (
@@ -2387,6 +2666,50 @@ impl App {
                     },
                     tokens.success,
                 ),
+                PacketDirection::Ipc => (
+                    "IPC",
+                    Color {
+                        a: 0.16,
+                        ..Color::from_rgb8(0x8B, 0x5C, 0xF6)
+                    },
+                    Color::from_rgb8(0xA7, 0x8B, 0xFA),
+                ),
+                PacketDirection::Watcher => (
+                    "WATCH",
+                    Color {
+                        a: 0.16,
+                        ..Color::from_rgb8(0xF5, 0x9E, 0x0B)
+                    },
+                    Color::from_rgb8(0xFB, 0xBF, 0x24),
+                ),
+                PacketDirection::Profile => (
+                    "PROF",
+                    Color {
+                        a: 0.16,
+                        ..Color::from_rgb8(0x14, 0xB8, 0xA6)
+                    },
+                    Color::from_rgb8(0x2D, 0xD4, 0xBF),
+                ),
+                PacketDirection::System => {
+                    let is_err = entry.device == "ERROR" || entry.device == "WARN";
+                    let fg = if is_err {
+                        tokens.danger
+                    } else {
+                        tokens.text_muted
+                    };
+                    (
+                        "SYS",
+                        Color {
+                            a: if is_err { 0.18 } else { 0.35 },
+                            ..if is_err {
+                                tokens.danger
+                            } else {
+                                tokens.control_bg
+                            }
+                        },
+                        fg,
+                    )
+                }
             };
             list = list.push(
                 container(
@@ -2440,6 +2763,73 @@ impl App {
         options
     }
 
+    fn titlebar(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut left = row![
+            svg(self.title_icon.clone())
+                .width(Length::Fixed(18.0))
+                .height(Length::Fixed(18.0)),
+            text("OpenRawmHub").size(12).color(tokens.text),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.mock {
+            left = left.push(pill_badge(
+                self.t("status.mock"),
+                tokens.accent_soft,
+                tokens.accent,
+                true,
+            ));
+        }
+
+        let drag_region = mouse_area(
+            container(row![left, hspace()].align_y(Alignment::Center))
+                .padding(Padding::from([0, 10]))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .on_press(Message::TitlePress);
+
+        let window_controls = row![
+            with_tooltip(
+                tokens,
+                titlebar_button(tokens, "─", false, Message::MinimizeWindow),
+                self.t("tip.title_min"),
+            ),
+            with_tooltip(
+                tokens,
+                titlebar_button(tokens, "□", false, Message::MaximizeWindow),
+                self.t("tip.title_max"),
+            ),
+            with_tooltip(
+                tokens,
+                titlebar_button(tokens, "×", true, Message::CloseWindow),
+                self.t("tip.title_close"),
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        container(
+            row![drag_region, window_controls]
+                .width(Length::Fill)
+                .height(Length::Fixed(32.0))
+                .padding(Padding::from([0, 4]))
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.sidebar_bg)),
+            border: Border {
+                color: tokens.border,
+                width: 0.0,
+                radius: border::Radius::default(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let tokens = self.tokens();
         let content: Element<'_, Message> = match self.tab {
@@ -2481,10 +2871,60 @@ impl App {
                 ..container::Style::default()
             });
 
-        row![self.sidebar(tokens), main_pane]
+        let workspace = row![self.sidebar(tokens), main_pane]
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+
+        // Right 3px resize edge strip + bottom 3px resize strip + bottom-right corner grip
+        // so borderless enlarging (`> 820×560`) works cleanly on all platforms.
+        let right_edge = mouse_area(
+            container(hspace())
+                .width(Length::Fixed(3.0))
+                .height(Length::Fill),
+        )
+        .interaction(mouse::Interaction::ResizingHorizontally)
+        .on_press(Message::ResizeWindow(window::Direction::East));
+
+        let bottom_edge = mouse_area(
+            container(hspace())
+                .width(Length::Fill)
+                .height(Length::Fixed(3.0)),
+        )
+        .interaction(mouse::Interaction::ResizingVertically)
+        .on_press(Message::ResizeWindow(window::Direction::South));
+
+        let corner_grip = mouse_area(
+            container(hspace())
+                .width(Length::Fixed(6.0))
+                .height(Length::Fixed(6.0)),
+        )
+        .interaction(mouse::Interaction::ResizingDiagonallyDown)
+        .on_press(Message::ResizeWindow(window::Direction::SouthEast));
+
+        let middle = row![workspace, right_edge]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let bottom = row![bottom_edge, corner_grip]
+            .width(Length::Fill)
+            .align_y(Alignment::End);
+
+        container(
+            column![self.titlebar(tokens), divider(tokens), middle, bottom]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.window_bg)),
+            border: Border {
+                color: tokens.border,
+                width: 1.0,
+                radius: border::Radius::from(0.0),
+            },
+            ..container::Style::default()
+        })
+        .into()
     }
 }
 
@@ -2519,8 +2959,8 @@ fn tick_100ms_stream() -> impl iced::futures::Stream<Item = Message> {
     interval_stream(Duration::from_millis(100), Message::Tick)
 }
 
-fn debug_1000ms_stream() -> impl iced::futures::Stream<Item = Message> {
-    interval_stream(Duration::from_millis(1000), Message::PollDebug)
+fn debug_400ms_stream() -> impl iced::futures::Stream<Item = Message> {
+    interval_stream(Duration::from_millis(400), Message::PollDebug)
 }
 
 fn interval_stream(
@@ -2573,6 +3013,8 @@ pub fn run(mock: bool, debug: bool) -> crate::Result<()> {
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(820.0, 560.0),
+            min_size: Some(iced::Size::new(820.0, 560.0)),
+            decorations: false,
             icon,
             ..iced::window::Settings::default()
         })
