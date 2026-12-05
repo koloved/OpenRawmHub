@@ -88,6 +88,12 @@ The repository must remain legally clean under the **MIT** license:
 
 ## 6. Quality & Verification Standards
 
+0. **Never push without an explicit request.** Committing locally is fine when
+   the task asks for it, but `git push` (and any other action that publishes to
+   a remote) requires the user to ask for it in that turn. Do not push "to be
+   safe", do not push at the end of a task, and do not push after a fix unless
+   the user says so.
+
 1. **Pre-commit / Phase Checks:**
    - `cargo fmt --all -- --check`
    - `cargo clippy --workspace --all-targets -- -D warnings`

@@ -98,10 +98,15 @@ fn launch(args: Args) -> error::Result<()> {
     if args.debug {
         command.arg("--debug");
     }
-    command.spawn()?;
+    let mut child = command.spawn()?;
 
     for _ in 0..50 {
         if ipc::is_running() {
+            break;
+        }
+        // If the daemon died, waiting the full five seconds only makes the
+        // window feel slow; open it and let it report the failure.
+        if matches!(child.try_wait(), Ok(Some(_))) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));

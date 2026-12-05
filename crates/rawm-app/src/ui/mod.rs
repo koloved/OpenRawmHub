@@ -363,7 +363,7 @@ impl App {
             }
             Ok(Response::Error { message }) => self.status = message,
             Ok(_) => {}
-            Err(_) => self.status = self.t("error.daemon").to_owned(),
+            Err(error) => self.status = format!("{}: {error}", self.t("error.daemon")),
         }
         if let Ok(Response::Profiles(profiles)) = call(&Request::ListProfiles) {
             self.profiles = profiles;

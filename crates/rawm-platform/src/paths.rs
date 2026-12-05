@@ -34,9 +34,25 @@ impl AppPaths {
                     "no local data directory",
                 ))
             })?;
-        Ok(Self {
-            root: base.join("OpenRawmHub"),
-        })
+        let root = base.join("OpenRawmHub");
+        // A locked-down or redirected profile can make the per-user directory
+        // unwritable. Fall back to a portable directory next to the executable
+        // instead of failing to start at all.
+        if std::fs::create_dir_all(&root).is_ok() {
+            return Ok(Self { root });
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(directory) = exe.parent()
+        {
+            let portable = directory.join("OpenRawmHub-data");
+            if std::fs::create_dir_all(&portable).is_ok() {
+                return Ok(Self { root: portable });
+            }
+        }
+        Err(crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("cannot create {}", root.display()),
+        )))
     }
 
     /// Creates a layout rooted at `root`.
